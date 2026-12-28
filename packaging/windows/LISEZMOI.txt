@@ -16,6 +16,12 @@ UTILISATION RAPIDE
 3. Le bouton « Plein écran (F11) » (ou un double-clic sur la vidéo) passe en plein écran.
    Échap ou F11 permet d'en sortir.
 
+MISES À JOUR
+------------
+Le bouton « Mises à jour » du bandeau vérifie si une nouvelle version est publiée sur GitHub.
+S'il y en a une, il suffit de cliquer sur « Télécharger et installer » : AirCast PC se ferme,
+installe la nouvelle version puis redémarre automatiquement.
+
 CONSEILS
 --------
 - Les deux PC doivent être sur le même réseau local (Wi-Fi ou Ethernet).

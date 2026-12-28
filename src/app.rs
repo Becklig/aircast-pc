@@ -4,10 +4,13 @@ use crate::capture::{self, CaptureConfig, CaptureState, CaptureStatus, MonitorIn
 use crate::host::{start_host, HostConfig, HostHandle};
 use crate::net;
 use crate::protocol::{self, display_code, format_code, parse_code, random_code};
-use crate::viewer::{connect_viewer, decode_jpeg, resolve_address, ViewerEvent, ViewerHandle};
+use crate::update::{self, CheckOutcome, InstallOutcome, ReleaseInfo, UpdateMsg};
+use crate::viewer::{connect_viewer, resolve_address, ViewerEvent, ViewerHandle};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Stroke, Vec2,
 };
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 const BG: Color32 = Color32::from_rgb(10, 14, 26);
@@ -46,6 +49,30 @@ enum ViewerStatus {
     Connecting,
     Streaming { server_name: String },
     Failed(String),
+}
+
+#[derive(Debug)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        latest: String,
+    },
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+    },
+    DownloadedManual {
+        version: String,
+        instructions: String,
+        path: PathBuf,
+    },
+    Restarting {
+        version: String,
+    },
+    Failed {
+        message: String,
+    },
 }
 
 struct HostViewInfo {
@@ -87,6 +114,11 @@ pub struct AirCastApp {
     rx_last_res: Option<(u32, u32)>,
     // Retour visuel des boutons « Copier »
     copied_at: Option<(Instant, String)>,
+    // Mises à jour
+    update_state: UpdateState,
+    update_rx: Option<Receiver<UpdateMsg>>,
+    update_generation: u64,
+    show_update_dialog: bool,
     ctx_handle: egui::Context,
 }
 
@@ -121,9 +153,18 @@ impl AirCastApp {
             rx_kbps: 0.0,
             rx_last_res: None,
             copied_at: None,
+            update_state: UpdateState::Idle,
+            update_rx: None,
+            update_generation: 0,
+            show_update_dialog: false,
             ctx_handle: ctx,
         };
         app.refresh_monitors();
+        // Vérification silencieuse au démarrage : le bouton du bandeau
+        // signale une éventuelle nouvelle version sans interrompre l'utilisateur.
+        if !cfg!(test) {
+            app.start_update_check();
+        }
         app
     }
 
@@ -231,10 +272,14 @@ impl AirCastApp {
 
     fn poll_viewer(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
+        let mut latest_frame = None;
         if let Some(viewer) = &self.viewer {
             while let Ok(event) = viewer.events.try_recv() {
                 events.push(event);
             }
+            // Une seule trame est conservée par le spectateur : on affiche
+            // toujours la plus récente et on saute les images intermédiaires.
+            latest_frame = viewer.take_frame();
         }
         let mut error: Option<String> = None;
         for event in events {
@@ -247,32 +292,37 @@ impl AirCastApp {
                     self.rx_fps = 0.0;
                     self.rx_kbps = 0.0;
                 }
-                ViewerEvent::Frame(frame) => {
-                    self.rx_window_frames += 1;
-                    self.rx_window_bytes += frame.jpeg.len() as u64;
-                    self.rx_last_res = Some((frame.width, frame.height));
-                    match decode_jpeg(&frame.jpeg) {
-                        Ok(rgba) => {
-                            let size = [frame.width as usize, frame.height as usize];
-                            let color = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-                            match &mut self.texture {
-                                Some(texture) if self.texture_size == size => {
-                                    texture.set(color, egui::TextureOptions::LINEAR);
-                                }
-                                _ => {
-                                    self.texture = Some(ctx.load_texture(
-                                        "viewer-frame",
-                                        color,
-                                        egui::TextureOptions::LINEAR,
-                                    ));
-                                    self.texture_size = size;
-                                }
-                            }
-                        }
-                        Err(message) => error = Some(message),
-                    }
-                }
                 ViewerEvent::Error(message) => error = Some(message),
+            }
+        }
+
+        if let Some(message) = error {
+            if self.viewer_status != ViewerStatus::Idle {
+                self.viewer = None;
+                self.texture = None;
+                self.texture_size = [0, 0];
+                self.viewer_status = ViewerStatus::Failed(message);
+                self.set_fullscreen(ctx, false);
+            }
+            return;
+        }
+
+        if let Some(frame) = latest_frame {
+            self.rx_window_frames += 1;
+            self.rx_window_bytes += frame.jpeg_len as u64;
+            self.rx_last_res = Some((frame.width, frame.height));
+            let size = [frame.width as usize, frame.height as usize];
+            let color = egui::ColorImage::from_rgb(size, &frame.rgb);
+            let same_size = self.texture_size == size;
+            match &mut self.texture {
+                Some(texture) if same_size => {
+                    texture.set(color, egui::TextureOptions::LINEAR);
+                }
+                _ => {
+                    self.texture =
+                        Some(ctx.load_texture("viewer-frame", color, egui::TextureOptions::LINEAR));
+                    self.texture_size = size;
+                }
             }
         }
 
@@ -285,15 +335,329 @@ impl AirCastApp {
             self.rx_window_frames = 0;
             self.rx_window_bytes = 0;
         }
+    }
 
-        if let Some(message) = error {
-            if self.viewer_status != ViewerStatus::Idle {
-                self.viewer = None;
-                self.texture = None;
-                self.texture_size = [0, 0];
-                self.viewer_status = ViewerStatus::Failed(message);
-                self.set_fullscreen(ctx, false);
+    fn start_update_check(&mut self) {
+        self.update_generation = self.update_generation.wrapping_add(1);
+        self.update_state = UpdateState::Checking;
+        self.update_rx = Some(update::spawn_check(self.update_generation));
+    }
+
+    fn start_update_download(&mut self, release: ReleaseInfo) {
+        self.update_generation = self.update_generation.wrapping_add(1);
+        self.update_state = UpdateState::Downloading {
+            release: release.clone(),
+        };
+        self.update_rx = Some(update::spawn_download(self.update_generation, release));
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let mut messages = Vec::new();
+        if let Some(receiver) = &self.update_rx {
+            while let Ok(message) = receiver.try_recv() {
+                messages.push(message);
             }
+        }
+        let mut finished = false;
+        for message in messages {
+            match message {
+                UpdateMsg::Checked { generation, result } => {
+                    if generation != self.update_generation {
+                        continue;
+                    }
+                    finished = true;
+                    self.update_state = match result {
+                        Ok(CheckOutcome::UpToDate { latest }) => UpdateState::UpToDate { latest },
+                        Ok(CheckOutcome::Available(release)) => UpdateState::Available(release),
+                        Err(message) => UpdateState::Failed { message },
+                    };
+                }
+                UpdateMsg::Downloaded {
+                    generation,
+                    release,
+                    result,
+                } => {
+                    if generation != self.update_generation {
+                        continue;
+                    }
+                    finished = true;
+                    match result {
+                        Ok(downloaded) => {
+                            match update::install(&downloaded.target, &downloaded.path, &release) {
+                                Ok(InstallOutcome::Restarting) => {
+                                    self.update_state = UpdateState::Restarting {
+                                        version: release.version.clone(),
+                                    };
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                Ok(InstallOutcome::Manual { instructions }) => {
+                                    self.update_state = UpdateState::DownloadedManual {
+                                        version: release.version,
+                                        instructions,
+                                        path: downloaded.path,
+                                    };
+                                }
+                                Err(message) => {
+                                    self.update_state = UpdateState::Failed { message };
+                                }
+                            }
+                        }
+                        Err(message) => {
+                            self.update_state = UpdateState::Failed { message };
+                        }
+                    }
+                }
+            }
+        }
+        if finished {
+            self.update_rx = None;
+        }
+    }
+
+    fn update_button(&mut self, ui: &mut egui::Ui) {
+        let available_version = match &self.update_state {
+            UpdateState::Available(release) => Some(release.version.clone()),
+            _ => None,
+        };
+        let checking = matches!(self.update_state, UpdateState::Checking);
+        let (label, fill, stroke, color) = match &available_version {
+            Some(version) => (
+                format!("Mise à jour {version}"),
+                ACCENT,
+                Stroke::NONE,
+                Color32::WHITE,
+            ),
+            None if checking => (
+                "Vérification…".to_string(),
+                Color32::TRANSPARENT,
+                Stroke::new(1.0, BORDER),
+                MUTED,
+            ),
+            None => (
+                "Mises à jour".to_string(),
+                Color32::TRANSPARENT,
+                Stroke::new(1.0, BORDER),
+                MUTED,
+            ),
+        };
+        let button = egui::Button::new(RichText::new(label).size(13.0).strong().color(color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(0.0, 34.0));
+        if ui.add(button).clicked() {
+            self.show_update_dialog = true;
+            if matches!(
+                self.update_state,
+                UpdateState::Idle | UpdateState::Failed { .. }
+            ) {
+                self.start_update_check();
+            }
+        }
+    }
+
+    fn show_update_dialog(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_update_dialog;
+        egui::Window::new("Mise à jour")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::RIGHT_TOP, [-24.0, 72.0])
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                self.update_dialog_contents(ui);
+            });
+        self.show_update_dialog = open;
+    }
+
+    fn update_dialog_contents(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(440.0);
+        section_title(ui, "MISES À JOUR");
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("AirCast PC {}", update::CURRENT_VERSION))
+                    .size(18.0)
+                    .strong(),
+            );
+        });
+        ui.add_space(8.0);
+
+        let mut request_check = false;
+        let mut request_download: Option<ReleaseInfo> = None;
+        let mut open_url: Option<String> = None;
+        let mut open_folder: Option<PathBuf> = None;
+        let mut close_dialog = false;
+
+        match &self.update_state {
+            UpdateState::Idle | UpdateState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Recherche d'une nouvelle version sur GitHub…")
+                            .size(13.5)
+                            .color(MUTED),
+                    );
+                });
+            }
+            UpdateState::UpToDate { latest } => {
+                ui.label(
+                    RichText::new(format!("Vous utilisez la dernière version ({latest})."))
+                        .size(14.0)
+                        .color(SUCCESS),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("AirCast PC vérifie les mises à jour auprès de GitHub.")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Vérifier à nouveau") {
+                        request_check = true;
+                    }
+                    if secondary_button(ui, "Fermer") {
+                        close_dialog = true;
+                    }
+                });
+            }
+            UpdateState::Available(release) => {
+                ui.label(
+                    RichText::new(format!("La version {} est disponible.", release.version))
+                        .size(15.5)
+                        .strong()
+                        .color(SUCCESS),
+                );
+                if !release.notes.is_empty() {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(FIELD_BG)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .max_height(190.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&release.notes).size(12.5).color(TEXT));
+                                });
+                        });
+                }
+                ui.add_space(12.0);
+                if primary_button(
+                    ui,
+                    &format!("Télécharger et installer la version {}", release.version),
+                    true,
+                ) {
+                    request_download = Some(release.clone());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Voir sur GitHub") {
+                        open_url = Some(release.html_url.clone());
+                    }
+                    if secondary_button(ui, "Plus tard") {
+                        close_dialog = true;
+                    }
+                });
+            }
+            UpdateState::Downloading { release } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Téléchargement de la version {}…", release.version))
+                            .size(13.5)
+                            .color(MUTED),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "La mise à jour sera installée automatiquement dès la fin du téléchargement.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+            }
+            UpdateState::DownloadedManual {
+                version,
+                instructions,
+                path,
+            } => {
+                ui.label(
+                    RichText::new(format!("La version {version} a été téléchargée."))
+                        .size(15.0)
+                        .strong()
+                        .color(SUCCESS),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(path.display().to_string())
+                        .font(FontId::monospace(11.5))
+                        .color(MUTED),
+                );
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(FIELD_BG)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(instructions).size(12.5).color(TEXT));
+                    });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Ouvrir le dossier") {
+                        open_folder = Some(path.clone());
+                    }
+                    if secondary_button(ui, "Fermer") {
+                        close_dialog = true;
+                    }
+                });
+            }
+            UpdateState::Restarting { version } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "Installation de la version {version} et redémarrage…"
+                        ))
+                        .size(13.5)
+                        .color(MUTED),
+                    );
+                });
+            }
+            UpdateState::Failed { message } => {
+                error_banner(ui, message);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Réessayer") {
+                        request_check = true;
+                    }
+                    if secondary_button(ui, "Voir les versions sur GitHub") {
+                        open_url = Some(update::RELEASES_URL.to_string());
+                    }
+                });
+            }
+        }
+
+        if let Some(url) = open_url {
+            update::open_url(&url);
+        }
+        if let Some(path) = open_folder {
+            update::open_folder(&path);
+        }
+        if request_check {
+            self.start_update_check();
+        }
+        if let Some(release) = request_download {
+            self.start_update_download(release);
+        }
+        if close_dialog {
+            self.show_update_dialog = false;
         }
     }
 
@@ -343,6 +707,8 @@ impl AirCastApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         self.tab_button(ui, Tab::Watch, "Regarder un écran");
                         self.tab_button(ui, Tab::Share, "Partager mon écran");
+                        ui.add_space(2.0);
+                        self.update_button(ui);
                     });
                 });
             });
@@ -944,6 +1310,7 @@ impl eframe::App for AirCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_viewer(&ctx);
+        self.poll_update(&ctx);
 
         if self.fullscreen && matches!(self.viewer_status, ViewerStatus::Streaming { .. }) {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -975,8 +1342,15 @@ impl eframe::App for AirCastApp {
                 });
         }
 
+        if self.show_update_dialog {
+            self.show_update_dialog(&ctx);
+        }
+
         if self.host.is_some() || self.viewer.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.update_rx.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
         if let Some((at, _)) = &self.copied_at {
             if at.elapsed() > Duration::from_millis(1600) {
@@ -1290,6 +1664,28 @@ mod tests {
             .render()
             .unwrap()
             .save(out_dir.join("04-plein-ecran.png"))
+            .unwrap();
+
+        {
+            let app = harness.state_mut();
+            app.fullscreen = false;
+            app.tab = Tab::Share;
+            app.viewer_status = ViewerStatus::Idle;
+            app.texture = None;
+            app.texture_size = [0, 0];
+            app.show_update_dialog = true;
+            app.update_state = UpdateState::Available(ReleaseInfo {
+                version: "1.1.1".to_string(),
+                notes: "• Fluidité améliorée et correction des coupures après quelques secondes.\n• Bouton de mise à jour intégré.\n• Installation simplifiée sous Windows et Linux.".to_string(),
+                html_url: update::RELEASES_URL.to_string(),
+                assets: Vec::new(),
+            });
+        }
+        harness.run();
+        harness
+            .render()
+            .unwrap()
+            .save(out_dir.join("05-mise-a-jour.png"))
             .unwrap();
     }
 }

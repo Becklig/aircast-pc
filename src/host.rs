@@ -246,8 +246,6 @@ fn handle_client(
     stop: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(8)));
     let _ = serve_client(stream, code, device_name, &hub, &stop);
 }
 
@@ -258,7 +256,11 @@ fn serve_client(
     hub: &Hub,
     stop: &AtomicBool,
 ) -> std::io::Result<()> {
+    // Les délais sont posés explicitement sur chaque descripteur : sous
+    // Windows, un clone de socket peut ne pas hériter des délais de l'original.
+    stream.set_write_timeout(Some(Duration::from_secs(8)))?;
     let reader_stream = stream.try_clone()?;
+    reader_stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(reader_stream);
     let mut writer = BufWriter::new(stream);
 
@@ -442,7 +444,8 @@ mod tests {
         wait_for_viewers(&host, 1);
 
         let raw = vec![120u8; 32 * 24 * 4];
-        let (jpeg, width, height) = capture::encode_rgba_jpeg(raw, 32, 24, 0, 75).unwrap();
+        let (jpeg, width, height) = capture::encode_rgba_jpeg(&raw, 32, 24, 0, 75).unwrap();
+        let (expected_rgb, _, _) = decode_jpeg(&jpeg).unwrap();
         host.hub.publish(Arc::new(StreamFrame {
             width,
             height,
@@ -450,19 +453,18 @@ mod tests {
             jpeg: Arc::new(jpeg.clone()),
         }));
 
-        let event = viewer
-            .events
-            .recv_timeout(Duration::from_secs(5))
-            .expect("trame attendue");
-        match event {
-            ViewerEvent::Frame(frame) => {
-                assert_eq!((frame.width, frame.height), (width, height));
-                assert_eq!(frame.jpeg, jpeg);
-                let decoded = decode_jpeg(&frame.jpeg).unwrap();
-                assert_eq!(decoded.len(), 32 * 24 * 4);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut received = None;
+        while std::time::Instant::now() < deadline && received.is_none() {
+            received = viewer.take_frame();
+            if received.is_none() {
+                thread::sleep(Duration::from_millis(10));
             }
-            other => panic!("événement inattendu : {other:?}"),
         }
+        let frame = received.expect("trame attendue");
+        assert_eq!((frame.width, frame.height), (width, height));
+        assert_eq!(frame.jpeg_len, jpeg.len());
+        assert_eq!(frame.rgb, expected_rgb);
 
         // La fermeture du partage est signalée au spectateur.
         host.stop();

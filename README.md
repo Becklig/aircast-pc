@@ -19,6 +19,7 @@ AirCast PC est prévu pour **Windows** et **Linux** : un PC diffuse son écran, 
 - Les images identiques ne sont pas réenvoyées : un écran statique ne consomme presque rien.
 - Statistiques en direct : images/s, débit (kb/s), résolution, nombre de spectateurs.
 - Affichage **plein écran** (bouton, double-clic, `F11`, sortie avec `Échap`).
+- **Mises à jour intégrées** : AirCast PC vérifie discrètement au démarrage si une nouvelle version est publiée sur GitHub ; le bouton **Mises à jour** du bandeau permet de la télécharger et de l'installer.
 - Messages d'erreur et interface entièrement en français.
 - Un seul exécutable, sans dépendance à un navigateur ni à Electron.
 
@@ -35,6 +36,19 @@ Les paquets sont publiés dans la page [Releases](../../releases) du dépôt.
 | Toutes distributions Linux x64 | `AirCast-PC-*-Linux-x86_64.AppImage` | `chmod +x AirCast-PC-*.AppImage` puis lancez-le. |
 
 Après installation sous Linux, l'application apparaît sous le nom **AirCast PC** dans le menu des applications.
+
+## Mises à jour
+
+AirCast PC contacte GitHub au démarrage pour comparer sa version à la dernière version publiée (aucune donnée personnelle n'est envoyée). Le bouton **Mises à jour** du bandeau s'illumine lorsqu'une version plus récente est disponible ; il ouvre un panneau qui présente les nouveautés et propose de télécharger la mise à jour :
+
+- **Windows (installateur)** : l'installateur de la nouvelle version est téléchargé, lancé silencieusement après la fermeture d'AirCast PC, puis l'application redémarre.
+- **Windows (version portable)** : l'exécutable est remplacé par la nouvelle version, puis AirCast PC redémarre.
+- **Linux (AppImage)** : l'AppImage est remplacée par la nouvelle version, puis AirCast PC redémarre.
+- **Linux (.deb / .rpm)** : le paquet adapté à la distribution est téléchargé dans votre dossier de téléchargements et les instructions d'installation sont affichées.
+
+La vérification et le téléchargement utilisent `curl` (présent sur Windows 10/11 et sur la plupart des distributions Linux), avec repli sur PowerShell ou `wget`. Pour installer la toute première version disposant du bouton de mise à jour, installez manuellement la version 1.1.0 une fois depuis la page des releases.
+
+<img src="docs/screenshot-mise-a-jour.png" alt="Panneau de mise à jour" width="640">
 
 ## Utilisation rapide
 
@@ -80,6 +94,8 @@ Après installation sous Linux, l'application apparaît sous le nom **AirCast PC
 | Capture impossible sous Linux Wayland | Installez `xdg-desktop-portal` et le portail de votre bureau (`xdg-desktop-portal-kde`, `xdg-desktop-portal-gnome`, `xdg-desktop-portal-wlr`…), reconnectez-vous, puis relancez le partage. En cas de doute, testez avec `aircast-pc --probe`. |
 | Capture noire | Sous Wayland, vérifiez que l'autorisation de partage a bien été accordée dans la fenêtre du portail. Sous Windows, un jeu ou une application en plein écran exclusif peut gêner la capture ; essayez le mode fenêtré. |
 | Le spectateur ne voit rien | L'hôte n'envoie une image que lorsque l'écran change : bougez la souris sur le PC partagé. |
+| Le flux s'interrompt après quelques secondes sans mouvement | Ce bogue de la version 1.0.0 est corrigé dans la version 1.1.0 : installez la mise à jour. |
+| La mise à jour ne se lance pas | Vérifiez la connexion Internet et que `curl` (ou PowerShell sous Windows) est disponible, puis réessayez ; vous pouvez aussi télécharger le paquet manuellement depuis la page des releases. |
 | Écran HDR | Les captures HDR ne sont pas prises en charge ; désactivez le HDR sur l'écran partagé si l'image reste noire. |
 
 ## Ligne de commande
@@ -119,7 +135,7 @@ Lancer les tests (protocole, encodage JPEG, hôte/spectateur de bout en bout, et
 cargo test
 ```
 
-Un test optionnel de rendu hors écran de l'interface (nécessite un backend Vulkan, par exemple Mesa lavapipe) génère des captures des quatre écrans principaux dans `target/ui-shots` :
+Un test optionnel de rendu hors écran de l'interface (nécessite un backend Vulkan, par exemple Mesa lavapipe) génère des captures des cinq écrans principaux dans `target/ui-shots` :
 
 ```bash
 cargo test render_ui_screenshots -- --ignored
@@ -145,7 +161,7 @@ L'exécutable obtenu est `target/x86_64-pc-windows-gnu/release/aircast-pc.exe`. 
 Le script `scripts/build-release.sh` construit l'exécutable Linux, puis (si les outils sont présents) les paquets `.deb`, `.rpm`, `.AppImage`, ainsi que l'installateur et le portable Windows :
 
 ```bash
-export VERSION=1.0.0
+export VERSION=1.1.0
 export PKG_CONFIG_PATH=/chemin/vers/pipewire/lib/pkgconfig   # si nécessaire
 export ZIG=/chemin/vers/zig
 export PATH="/chemin/vers/cargo-zigbuild:$PATH"
@@ -168,9 +184,10 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 │   ├── app.rs                  Interface graphique egui (thème sombre, 2 onglets)
 │   ├── protocol.rs             Protocole binaire AirCast (hello, trames JPEG)
 │   ├── net.rs                  Adresses IPv4 locales et nom du PC
-│   ├── capture.rs              Capture xcap, redimensionnement, JPEG, anti-doublon xxh3
+│   ├── capture.rs              Capture xcap, redimensionnement SIMD, JPEG, anti-doublon xxh3
 │   ├── host.rs                 Serveur TCP, authentification, envoi aux spectateurs
-│   └── viewer.rs               Client TCP, connexion, réception et décodage JPEG
+│   ├── viewer.rs               Client TCP, connexion, réception et décodage JPEG
+│   └── update.rs               Vérification GitHub, téléchargement et installation des mises à jour
 ├── assets/                     Icônes (PNG 32→512, ICO)
 ├── docs/                       Captures d'écran de l'interface pour le README
 ├── packaging/
@@ -185,9 +202,9 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 
 ### Fonctionnement interne
 
-- Un **fil de capture** unique capture l'écran via `xcap::Monitor::video_recorder`, limite la cadence, ignore les images identiques (empreinte xxHash3), réduit l'image si besoin et l'encode en JPEG. La dernière trame encodée est publiée dans un `Hub` partagé (mutex + variable de condition).
+- Un **fil de capture** unique capture l'écran via `xcap::Monitor::video_recorder` (cadence plafonnée et tampons réutilisés sous Windows/macOS), limite la cadence, ignore les images identiques (empreinte xxHash3), réduit l'image si besoin avec `fast_image_resize` (SIMD) et l'encode en JPEG avec `jpeg-encoder` (SIMD). La dernière trame encodée est publiée dans un `Hub` partagé (mutex + variable de condition).
 - Un **fil d'écoute** accepte les connexions TCP. Chaque spectateur authentifié reçoit un fil dédié qui attend la trame suivante et l'écrit sur la socket ; un spectateur lent ne bloque donc ni la capture ni les autres spectateurs.
-- Côté **spectateur**, un fil dédié gère la connexion, l'authentification et la réception ; il transmet les événements à l'interface par un canal `mpsc` et réveille egui à chaque trame. L'interface décode le JPEG et met à jour une texture GPU.
+- Côté **spectateur**, un fil dédié gère la connexion, l'authentification, la réception et le **décodage JPEG** en pixels RGB ; il ne conserve que la dernière image décodée (les images intermédiaires sont remplacées si l'interface est en retard) et réveille egui. L'interface convertit directement les pixels RGB en texture GPU et les affiche, sans accumulation de retard.
 - **Protocole AirCast** (TCP, entiers en big-endian, port par défaut 47800) :
   ```text
   Client → Hôte :  "AIRC" | version:u16 | code:u32                      (10 octets)

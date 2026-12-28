@@ -5,6 +5,7 @@ mod capture;
 mod host;
 mod net;
 mod protocol;
+mod update;
 mod viewer;
 
 use eframe::egui;

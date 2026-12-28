@@ -1,5 +1,5 @@
-//! Client spectateur : se connecte au partageur, s'authentifie et reçoit les
-//! trames JPEG.
+//! Client spectateur : se connecte au partageur, s'authentifie, reçoit et
+//! décode les trames JPEG.
 
 use crate::protocol::{
     read_frame_header, read_frame_payload, read_server_hello, write_client_hello, DEFAULT_PORT,
@@ -8,7 +8,7 @@ use crate::protocol::{
 use std::io::{BufReader, BufWriter, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -16,28 +16,40 @@ use std::time::Duration;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone)]
+/// Dernière image décodée, prête à être affichée (RGB 8 bits, sans alpha).
+#[derive(Debug)]
 pub struct ReceivedFrame {
     pub width: u32,
     pub height: u32,
-    pub jpeg: Vec<u8>,
+    /// Taille du JPEG reçu sur le réseau (pour les statistiques).
+    pub jpeg_len: usize,
+    pub rgb: Vec<u8>,
 }
 
 #[derive(Debug)]
 pub enum ViewerEvent {
     Connected { server_name: String },
-    Frame(ReceivedFrame),
     Error(String),
 }
 
 pub struct ViewerHandle {
     stop: Arc<AtomicBool>,
     stream: Arc<Mutex<Option<TcpStream>>>,
+    /// Événements de connexion et d'erreur (peu nombreux).
     pub events: Receiver<ViewerEvent>,
+    /// Dernière trame décodée. Une seule trame est conservée : si l'interface
+    /// est en retard, les images intermédiaires sont remplacées par la plus
+    /// récente au lieu de s'accumuler et de créer un retard croissant.
+    latest: Arc<Mutex<Option<ReceivedFrame>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ViewerHandle {
+    /// Récupère la dernière trame décodée, si une nouvelle est arrivée.
+    pub fn take_frame(&self) -> Option<ReceivedFrame> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
     /// Demande l'arrêt de la réception. Le thread se termine rapidement.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -92,30 +104,39 @@ fn connect_first(addrs: &[SocketAddr]) -> Result<TcpStream, String> {
     ))
 }
 
-/// Lance la connexion et la réception des trames dans un thread dédié.
+/// Lance la connexion, la réception et le décodage des trames dans un thread
+/// dédié.
 ///
-/// `wake` est appelé à chaque événement pour réveiller l'interface.
+/// `wake` est appelé à chaque événement pour réveiller l'interface ; les
+/// images décodées sont récupérées avec [`ViewerHandle::take_frame`].
 pub fn connect_viewer<W>(address: SocketAddr, code: u32, wake: W) -> ViewerHandle
 where
     W: Fn() + Send + 'static,
 {
     let stop = Arc::new(AtomicBool::new(false));
     let stream_slot: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+    let latest_slot: Arc<Mutex<Option<ReceivedFrame>>> = Arc::new(Mutex::new(None));
     let (sender, receiver) = mpsc::channel();
 
     let stop_thread = stop.clone();
     let stream_thread = stream_slot.clone();
+    let latest_thread = latest_slot.clone();
     let thread = thread::Builder::new()
         .name("aircast-viewer".to_string())
         .spawn(move || {
-            let emit = |event: ViewerEvent| {
-                wake();
-                let _ = sender.send(event);
-            };
-            let result = run_viewer(address, code, &stop_thread, &stream_thread, &emit);
+            let result = run_viewer(
+                address,
+                code,
+                &stop_thread,
+                &stream_thread,
+                &latest_thread,
+                &wake,
+                &sender,
+            );
             if let Err(message) = result {
                 if !stop_thread.load(Ordering::Relaxed) {
-                    emit(ViewerEvent::Error(message));
+                    let _ = sender.send(ViewerEvent::Error(message));
+                    wake();
                 }
             }
         })
@@ -125,33 +146,47 @@ where
         stop,
         stream: stream_slot,
         events: receiver,
+        latest: latest_slot,
         thread: Some(thread),
     }
 }
 
-fn run_viewer<F>(
+fn run_viewer<W>(
     address: SocketAddr,
     code: u32,
     stop: &AtomicBool,
     stream_slot: &Mutex<Option<TcpStream>>,
-    emit: &F,
+    latest_slot: &Mutex<Option<ReceivedFrame>>,
+    wake: &W,
+    events: &Sender<ViewerEvent>,
 ) -> Result<(), String>
 where
-    F: Fn(ViewerEvent),
+    W: Fn(),
 {
     let stream = connect_first(&[address])?;
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+
+    let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
+    let writer_stream = stream.try_clone().map_err(|e| e.to_string())?;
+    // Sous Windows, chaque descripteur obtenu par `try_clone` peut garder son
+    // propre délai : on règle donc explicitement les délais sur les deux
+    // descripteurs utilisés pendant la poignée de main.
+    for handle in [&reader_stream, &writer_stream] {
+        handle
+            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+            .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
+        handle
+            .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+            .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
+    }
     *stream_slot.lock().unwrap_or_else(|e| e.into_inner()) =
         Some(stream.try_clone().map_err(|e| e.to_string())?);
 
-    let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(reader_stream);
-    let mut writer = BufWriter::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut writer = BufWriter::new(writer_stream);
 
     write_client_hello(&mut writer, code)
         .map_err(|e| format!("Impossible d'envoyer la demande de connexion : {e}"))?;
@@ -163,8 +198,17 @@ where
         _ => return Err("Le partageur a refusé la connexion.".to_string()),
     }
 
-    let _ = stream.set_read_timeout(None);
-    emit(ViewerEvent::Connected { server_name });
+    // Plus aucun délai de lecture pendant la diffusion : un écran statique
+    // peut rester silencieux longtemps sans que le flux soit considéré comme
+    // interrompu. Le délai doit être retiré sur le descripteur du lecteur
+    // lui-même (le clone peut avoir conservé le délai de la poignée de main).
+    reader
+        .get_ref()
+        .set_read_timeout(None)
+        .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
+
+    let _ = events.send(ViewerEvent::Connected { server_name });
+    wake();
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -185,11 +229,16 @@ where
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        emit(ViewerEvent::Frame(ReceivedFrame {
-            width: header.width,
-            height: header.height,
-            jpeg: payload,
-        }));
+        let jpeg_len = payload.len();
+        let (rgb, width, height) =
+            decode_jpeg(&payload).map_err(|e| format!("Flux vidéo interrompu : {e}"))?;
+        *latest_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReceivedFrame {
+            width,
+            height,
+            jpeg_len,
+            rgb,
+        });
+        wake();
     }
 }
 
@@ -203,11 +252,14 @@ fn is_disconnect(error: &std::io::Error) -> bool {
     )
 }
 
-/// Décode une trame JPEG reçue en image RGBA.
-pub fn decode_jpeg(jpeg: &[u8]) -> Result<Vec<u8>, String> {
+/// Décode une trame JPEG reçue en pixels RGB 8 bits.
+pub fn decode_jpeg(jpeg: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
         .map_err(|e| format!("Image reçue illisible : {e}"))?;
-    Ok(image.to_rgba8().into_raw())
+    let width = image.width();
+    let height = image.height();
+    let rgb = image.into_rgb8().into_raw();
+    Ok((rgb, width, height))
 }
 
 #[cfg(test)]
@@ -215,6 +267,35 @@ mod tests {
     use super::*;
     use crate::protocol::*;
     use std::io::Write;
+    use std::time::Instant;
+
+    fn sample_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let mut raw = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                raw.extend_from_slice(&[
+                    (x * 255 / width.max(1)) as u8,
+                    (y * 255 / height.max(1)) as u8,
+                    90,
+                    255,
+                ]);
+            }
+        }
+        crate::capture::encode_rgba_jpeg(&raw, width, height, 0, 80)
+            .unwrap()
+            .0
+    }
+
+    fn wait_for_frame(viewer: &ViewerHandle, timeout: Duration) -> Option<ReceivedFrame> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(frame) = viewer.take_frame() {
+                return Some(frame);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        viewer.take_frame()
+    }
 
     #[test]
     fn resolves_address_with_and_without_port() {
@@ -229,9 +310,10 @@ mod tests {
     #[test]
     fn jpeg_decode_roundtrip() {
         let raw = vec![200u8; 8 * 8 * 4];
-        let (jpeg, _, _) = crate::capture::encode_rgba_jpeg(raw, 8, 8, 0, 80).unwrap();
-        let decoded = decode_jpeg(&jpeg).unwrap();
-        assert_eq!(decoded.len(), 8 * 8 * 4);
+        let (jpeg, width, height) = crate::capture::encode_rgba_jpeg(&raw, 8, 8, 0, 80).unwrap();
+        let (rgb, decoded_width, decoded_height) = decode_jpeg(&jpeg).unwrap();
+        assert_eq!((decoded_width, decoded_height), (width, height));
+        assert_eq!(rgb.len(), 8 * 8 * 3);
         assert!(decode_jpeg(b"pas un jpeg").is_err());
     }
 
@@ -239,6 +321,8 @@ mod tests {
     fn viewer_receives_frame_from_fake_server() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let jpeg = sample_jpeg(32, 24);
+        let jpeg_for_server = jpeg.clone();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -246,16 +330,15 @@ mod tests {
             assert_eq!(code, 424_242);
             let mut writer = BufWriter::new(stream.try_clone().unwrap());
             write_server_hello(&mut writer, STATUS_OK, "Serveur test").unwrap();
-            let payload = vec![1u8, 2, 3, 4, 5];
             write_frame(
                 &mut writer,
                 FrameHeader {
-                    width: 320,
-                    height: 240,
+                    width: 32,
+                    height: 24,
                     seq: 7,
-                    payload_len: payload.len() as u32,
+                    payload_len: jpeg_for_server.len() as u32,
                 },
-                &payload,
+                &jpeg_for_server,
             )
             .unwrap();
             writer.flush().unwrap();
@@ -265,26 +348,74 @@ mod tests {
         });
 
         let mut viewer = connect_viewer(addr, 424_242, || {});
-        let mut got_frame = false;
         let mut connected = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while std::time::Instant::now() < deadline && !got_frame {
-            match viewer.events.recv_timeout(Duration::from_millis(200)) {
-                Ok(ViewerEvent::Connected { server_name }) => {
-                    assert_eq!(server_name, "Serveur test");
-                    connected = true;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut frame = None;
+        while Instant::now() < deadline && (frame.is_none() || !connected) {
+            while let Ok(event) = viewer.events.try_recv() {
+                match event {
+                    ViewerEvent::Connected { server_name } => {
+                        assert_eq!(server_name, "Serveur test");
+                        connected = true;
+                    }
+                    ViewerEvent::Error(message) => panic!("erreur inattendue : {message}"),
                 }
-                Ok(ViewerEvent::Frame(frame)) => {
-                    assert_eq!((frame.width, frame.height), (320, 240));
-                    assert_eq!(frame.jpeg, vec![1, 2, 3, 4, 5]);
-                    got_frame = true;
-                }
-                Ok(ViewerEvent::Error(message)) => panic!("erreur inattendue : {message}"),
-                Err(_) => {}
+            }
+            if frame.is_none() {
+                frame = viewer.take_frame();
+            }
+            if frame.is_none() || !connected {
+                thread::sleep(Duration::from_millis(10));
             }
         }
         assert!(connected, "le spectateur aurait dû être connecté");
-        assert!(got_frame, "le spectateur aurait dû recevoir une trame");
+        let frame = frame.expect("le spectateur aurait dû recevoir une trame");
+        assert_eq!((frame.width, frame.height), (32, 24));
+        assert_eq!(frame.jpeg_len, jpeg.len());
+        assert_eq!(frame.rgb.len(), 32 * 24 * 3);
+        viewer.stop();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn viewer_keeps_waiting_when_server_is_idle() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jpeg = sample_jpeg(16, 16);
+        let jpeg_for_server = jpeg.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = read_client_hello(&mut reader).unwrap();
+            let mut writer = BufWriter::new(stream.try_clone().unwrap());
+            write_server_hello(&mut writer, STATUS_OK, "Serveur muet").unwrap();
+            // Écran statique : aucune trame pendant un moment.
+            thread::sleep(Duration::from_millis(800));
+            write_frame(
+                &mut writer,
+                FrameHeader {
+                    width: 16,
+                    height: 16,
+                    seq: 1,
+                    payload_len: jpeg_for_server.len() as u32,
+                },
+                &jpeg_for_server,
+            )
+            .unwrap();
+            writer.flush().unwrap();
+            thread::sleep(Duration::from_millis(150));
+        });
+
+        let mut viewer = connect_viewer(addr, 123_456, || {});
+        let frame = wait_for_frame(&viewer, Duration::from_secs(5))
+            .expect("la trame envoyée après une pause aurait dû arriver");
+        assert_eq!((frame.width, frame.height), (16, 16));
+        while let Ok(event) = viewer.events.try_recv() {
+            match event {
+                ViewerEvent::Connected { .. } => {}
+                ViewerEvent::Error(message) => panic!("le flux aurait dû rester actif : {message}"),
+            }
+        }
         viewer.stop();
         server.join().unwrap();
     }
