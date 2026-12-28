@@ -1,0 +1,68 @@
+# Configuration nFPM pour générer les paquets .deb et .rpm d'AirCast PC.
+# Variables attendues : ROOT (racine du dépôt), VERSION (ex. 1.0.0).
+name: aircast-pc
+arch: amd64
+platform: linux
+version: ${VERSION}
+section: net
+priority: optional
+maintainer: Becklig <rengodlevrai@gmail.com>
+vendor: Becklig
+homepage: https://github.com/Becklig/aircast-pc
+license: MIT
+description: |
+  Partage d'écran PC à PC sur le réseau local.
+  AirCast PC diffuse l'écran d'un ordinateur Windows ou Linux vers un autre
+  ordinateur du même réseau local, avec code de sécurité à 6 chiffres,
+  affichage plein écran et réglages de fluidité, qualité et résolution.
+  Fonctionne sous X11 et Wayland (via PipeWire/portail selon l'environnement).
+
+contents:
+  - src: ${ROOT}/target/release/aircast-pc
+    dst: /usr/bin/aircast-pc
+    file_info:
+      mode: 0755
+  - src: ${ROOT}/packaging/linux/aircast-pc.desktop
+    dst: /usr/share/applications/aircast-pc.desktop
+    file_info:
+      mode: 0644
+  - src: ${ROOT}/assets/icon-32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/aircast-pc.png
+  - src: ${ROOT}/assets/icon-48.png
+    dst: /usr/share/icons/hicolor/48x48/apps/aircast-pc.png
+  - src: ${ROOT}/assets/icon-64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/aircast-pc.png
+  - src: ${ROOT}/assets/icon-128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/aircast-pc.png
+  - src: ${ROOT}/assets/icon.png
+    dst: /usr/share/icons/hicolor/256x256/apps/aircast-pc.png
+  - src: ${ROOT}/assets/icon-512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/aircast-pc.png
+  - src: ${ROOT}/LICENSE
+    dst: /usr/share/doc/aircast-pc/LICENSE
+  - src: ${ROOT}/README.md
+    dst: /usr/share/doc/aircast-pc/README.md
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.34)
+      - libgcc-s1
+      - libpipewire-0.3-0 | libpipewire-0.3-0t64
+      - libxcb1
+      - libxau6
+    recommends:
+      - xdg-desktop-portal
+      - libegl1
+      - libgl1
+  rpm:
+    depends:
+      - glibc >= 2.34
+      - libgcc_s.so.1()(64bit)
+      - libpipewire-0.3.so.0()(64bit)
+      - libxcb.so.1()(64bit)
+      - libXau.so.6()(64bit)
+    recommends:
+      - xdg-desktop-portal
+      - mesa-libEGL
+      - mesa-libGL

@@ -1,0 +1,48 @@
+[package]
+name = "aircast-pc"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Diffusion d'écran PC à PC sur le réseau local (Windows et Linux)"
+license = "MIT"
+repository = "https://github.com/Becklig/aircast-pc"
+authors = ["Becklig"]
+keywords = ["screen-sharing", "screen-mirroring", "airplay", "lan", "rust"]
+categories = ["gui", "network-programming"]
+
+[[bin]]
+name = "aircast-pc"
+path = "src/main.rs"
+
+[dependencies]
+xcap = "0.11"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+getrandom = "0.3"
+if-addrs = "0.16"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "wayland",
+    "x11",
+    "clipboard",
+] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+] }
+
+[dev-dependencies]
+# Rendu hors écran de l'interface pour les tests de régression visuelle.
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

@@ -1,0 +1,28 @@
+AirCast PC - Partage d'écran PC à PC sur le réseau local
+=========================================================
+
+UTILISATION RAPIDE
+------------------
+1. Sur le PC qui partage l'écran :
+   - ouvrez AirCast PC et choisissez « Partager mon écran » ;
+   - cliquez sur « Démarrer le partage » ;
+   - notez l'adresse affichée (ex. 192.168.1.20:47800) et le code de sécurité à 6 chiffres.
+   - Si Windows demande l'autorisation d'accéder au réseau, autorisez les réseaux privés.
+
+2. Sur l'autre PC (même réseau local) :
+   - ouvrez AirCast PC et choisissez « Regarder un écran » ;
+   - saisissez l'adresse et le code de sécurité, puis cliquez sur « Se connecter ».
+
+3. Le bouton « Plein écran (F11) » (ou un double-clic sur la vidéo) passe en plein écran.
+   Échap ou F11 permet d'en sortir.
+
+CONSEILS
+--------
+- Les deux PC doivent être sur le même réseau local (Wi-Fi ou Ethernet).
+- Le code de sécurité protège l'accès au partage : ne le communiquez qu'à des personnes de confiance.
+- Les flux ne sont pas chiffrés : utilisez AirCast PC sur un réseau de confiance.
+- En cas de blocage, vérifiez que le pare-feu autorise aircast-pc.exe sur le réseau privé (port TCP 47800).
+
+Désinstallation : Paramètres Windows > Applications > AirCast PC, ou le raccourci « Désinstaller AirCast PC » du menu Démarrer.
+
+Code source : https://github.com/Becklig/aircast-pc (licence MIT)

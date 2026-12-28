@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AirCast PC
+GenericName=Partage d'écran local
+Comment=Partager ou regarder un écran sur le réseau local
+Exec=aircast-pc
+Icon=aircast-pc
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=screen;cast;mirror;partage;ecran;diffusion;airplay;
+StartupNotify=true
+StartupWMClass=aircast-pc
