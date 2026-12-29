@@ -51,9 +51,11 @@ CONSEILS
   Linux → Windows). En cas de refus, cliquez sur « Autoriser dans le pare-feu
   Windows », ou autorisez aircast-pc.exe dans Pare-feu Windows Defender.
 - Audio : cochez « Partager l'audio du système » avant de démarrer le partage. Le son est
-  capturé sur la sortie par défaut de Windows (WASAPI) et lu automatiquement chez les
-  spectateurs équipés d'AirCast PC 1.4 ou plus récent. Vérifiez le volume des deux PC ;
-  l'état de l'audio est indiqué dans la carte « Code de sécurité & Adresse ».
+  capturé sur la sortie par défaut de Windows (WASAPI, tampon 60 ms) et lu automatiquement
+  chez les spectateurs équipés d'AirCast PC 1.4 ou plus récent. Les files audio sont bornées
+  à environ 100 ms de chaque côté et un nouveau spectateur démarre sur le son en cours
+  (aucun historique en retard n'est rejoué). Vérifiez le volume des deux PC ; l'état de
+  l'audio est indiqué dans la carte « Code de sécurité & Adresse ».
 - Thèmes : Nordic Dark, Amethyst Night, Crisp Light, Cyber Teal, Carbon & Amber,
   Forest Moss, Warm Cream & Navy, Solarized Dark, Dracula / Retro Cyber et
   Monochrome Stealth.

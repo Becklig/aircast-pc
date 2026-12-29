@@ -21,10 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-/// Nombre maximal de paquets en attente côté lecteur (environ 1 seconde).
+/// Nombre maximal de paquets en attente côté lecteur (environ 100 ms).
 /// Au-delà, les paquets les plus anciens sont abandonnés pour borner la
 /// latence au lieu de laisser le retard s'accumuler.
-pub const MAX_PLAYBACK_QUEUE: usize = 50;
+pub const MAX_PLAYBACK_QUEUE: usize = 5;
 
 /// État lisible de la capture ou de la lecture audio.
 #[allow(dead_code)]
@@ -476,6 +476,13 @@ struct PlaybackState {
     stop: bool,
 }
 
+fn enqueue_playback_packet(queue: &mut VecDeque<Vec<u8>>, packet: Vec<u8>, max: usize) {
+    while queue.len() >= max {
+        queue.pop_front();
+    }
+    queue.push_back(packet);
+}
+
 /// Lecteur audio du spectateur. Le processus ou le flux de lecture n'est
 /// démarré qu'au premier paquet reçu.
 pub struct AudioPlayer {
@@ -525,10 +532,7 @@ impl AudioPlayer {
         if guard.stop {
             return;
         }
-        while guard.queue.len() >= MAX_PLAYBACK_QUEUE {
-            guard.queue.pop_front();
-        }
-        guard.queue.push_back(packet.to_vec());
+        enqueue_playback_packet(&mut guard.queue, packet.to_vec(), MAX_PLAYBACK_QUEUE);
         condvar.notify_one();
     }
 
@@ -810,8 +814,8 @@ mod windows_audio {
 
     const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
     #[cfg(not(test))]
-    const BUFFER_DURATION_100NS: i64 = 2_000_000; // 200 ms
-    const LOOPBACK_DURATION_100NS: i64 = 2_000_000; // 200 ms
+    const BUFFER_DURATION_100NS: i64 = 600_000; // 60 ms
+    const LOOPBACK_DURATION_100NS: i64 = 600_000; // 60 ms
 
     fn mix_format_details(pointer: *const WAVEFORMATEX) -> (WAVEFORMATEX, bool) {
         let format = unsafe { ptr::read_unaligned(pointer) };
@@ -1136,6 +1140,18 @@ mod tests {
         }
         assert_eq!(player.status(), AudioStatus::Active);
         assert_eq!(player.error(), None);
+    }
+
+    #[test]
+    fn playback_queue_keeps_only_recent_packets() {
+        let mut queue = VecDeque::new();
+        for seq in 0..20u8 {
+            enqueue_playback_packet(&mut queue, vec![seq], MAX_PLAYBACK_QUEUE);
+        }
+        assert_eq!(MAX_PLAYBACK_QUEUE, 5);
+        assert_eq!(queue.len(), MAX_PLAYBACK_QUEUE);
+        assert_eq!(queue.front().unwrap()[0], 15);
+        assert_eq!(queue.back().unwrap()[0], 19);
     }
 
     #[test]

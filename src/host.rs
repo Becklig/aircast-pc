@@ -28,8 +28,9 @@ pub struct HostConfig {
 }
 
 /// Nombre maximal de paquets audio conservés pour les spectateurs
-/// (environ 2 secondes). Au-delà, les plus anciens sont abandonnés.
-const MAX_AUDIO_QUEUE: usize = 100;
+/// (environ 100 ms : 5 paquets de 20 ms). Au-delà, les plus anciens sont
+/// abandonnés pour que la latence ne s'accumule jamais.
+const MAX_AUDIO_QUEUE: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct StreamFrame {
@@ -70,10 +71,16 @@ impl Hub {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.next_audio_seq = guard.next_audio_seq.wrapping_add(1);
         let seq = guard.next_audio_seq;
-        if guard.audio.len() >= MAX_AUDIO_QUEUE {
-            guard.audio.pop_front();
+        if guard.viewers == 0 {
+            // Personne n'écoute : on ne constitue pas d'historique qui serait
+            // rejoué en retard au prochain spectateur.
+            guard.audio.clear();
+        } else {
+            if guard.audio.len() >= MAX_AUDIO_QUEUE {
+                guard.audio.pop_front();
+            }
+            guard.audio.push_back((seq, Arc::new(pcm)));
         }
-        guard.audio.push_back((seq, Arc::new(pcm)));
         drop(guard);
         self.changed.notify_all();
     }
@@ -81,13 +88,22 @@ impl Hub {
 
 struct ViewerGuard<'a> {
     hub: &'a Hub,
+    audio_start_seq: u64,
 }
 
 impl<'a> ViewerGuard<'a> {
     fn new(hub: &'a Hub) -> Self {
         let mut guard = hub.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.viewers = guard.viewers.saturating_add(1);
-        Self { hub }
+        let audio_start_seq = guard.next_audio_seq;
+        Self {
+            hub,
+            audio_start_seq,
+        }
+    }
+
+    fn audio_start_seq(&self) -> u64 {
+        self.audio_start_seq
     }
 }
 
@@ -95,6 +111,9 @@ impl Drop for ViewerGuard<'_> {
     fn drop(&mut self) {
         let mut guard = self.hub.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.viewers = guard.viewers.saturating_sub(1);
+        if guard.viewers == 0 {
+            guard.audio.clear();
+        }
     }
 }
 
@@ -322,6 +341,13 @@ fn handle_client(
     hub: Arc<Hub>,
     stop: Arc<AtomicBool>,
 ) {
+    // Sous Windows, un socket accepté par un écouteur non bloquant hérite du
+    // mode non bloquant (contrairement à Linux). On force donc le mode
+    // bloquant : sinon les lectures et écritures échouent avec WouldBlock et
+    // le partage se referme aussitôt après la connexion du spectateur.
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let _ = stream.set_nodelay(true);
     let _ = serve_client(stream, code, device_name, hub, stop);
 }
@@ -350,13 +376,15 @@ fn serve_client(
     }
     write_server_hello(&mut writer, STATUS_OK, device_name)?;
 
-    let _viewer = ViewerGuard::new(&hub);
+    let viewer = ViewerGuard::new(&hub);
     if version >= PROTOCOL_VERSION_AUDIO {
         // Version 3 : accusés de réception et paquets audio entrelacés.
+        // Chaque spectateur démarre sur le flux audio courant : l'historique
+        // éventuel déjà en file ne lui est pas rejoué.
         reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(200)))?;
-        serve_client_v3(reader, writer, hub.clone(), stop)
+        serve_client_v3(reader, writer, hub.clone(), stop, viewer.audio_start_seq())
     } else if version >= PROTOCOL_VERSION_ACK {
         // Version 2 : lecture des accusés de réception avec un délai court
         // pour pouvoir s'arrêter proprement.
@@ -506,6 +534,7 @@ fn serve_client_v3(
     mut writer: BufWriter<TcpStream>,
     hub: Arc<Hub>,
     stop: Arc<AtomicBool>,
+    audio_start_seq: u64,
 ) -> std::io::Result<()> {
     const ACK_TIMEOUT: Duration = Duration::from_secs(10);
     let ack_seq = Arc::new(AtomicU64::new(0));
@@ -548,7 +577,7 @@ fn serve_client_v3(
 
     let result = (|| -> std::io::Result<()> {
         let mut last_video_seq: u64 = 0;
-        let mut last_audio_seq: u64 = 0;
+        let mut last_audio_seq: u64 = audio_start_seq;
         let mut frame_in_flight: Option<(u64, Instant)> = None;
         loop {
             if stop.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
@@ -862,6 +891,79 @@ mod tests {
         }
         assert_eq!(host.audio_packets_sent(), 1);
         assert_eq!(host.audio_bytes_sent(), AUDIO_PACKET_BYTES as u64);
+        host.stop();
+    }
+
+    #[test]
+    fn host_waits_for_slow_client_hello() {
+        let mut host = start_host_inner(test_config(654_322), false).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        // Laisse le serveur accepter la connexion avant l'envoi du hello :
+        // sous Windows, un socket accepté resté non bloquant échouerait aussitôt.
+        thread::sleep(Duration::from_millis(150));
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello(&mut writer, 654_322).unwrap();
+        let mut reader = BufReader::new(stream);
+        let (status, name) = read_server_hello(&mut reader).unwrap();
+        assert_eq!(status, STATUS_OK);
+        assert_eq!(name, "PC de test");
+        host.stop();
+    }
+
+    #[test]
+    fn host_audio_queue_is_bounded_and_cleared_without_viewers() {
+        let host = start_host_inner(test_config(555_001), false).unwrap();
+        let viewer = ViewerGuard::new(&host.hub);
+        for seq in 0..20u8 {
+            host.hub.publish_audio(vec![seq; AUDIO_PACKET_BYTES]);
+        }
+        {
+            let shared = host.hub.shared.lock().unwrap();
+            assert_eq!(MAX_AUDIO_QUEUE, 5);
+            assert_eq!(shared.audio.len(), MAX_AUDIO_QUEUE);
+            let first_seq = shared.audio.front().unwrap().0;
+            let last_seq = shared.audio.back().unwrap().0;
+            assert_eq!(last_seq - first_seq + 1, MAX_AUDIO_QUEUE as u64);
+            assert_eq!(shared.audio.front().unwrap().1[0], 15);
+            assert_eq!(shared.audio.back().unwrap().1[0], 19);
+        }
+        drop(viewer);
+        assert!(host.hub.shared.lock().unwrap().audio.is_empty());
+        host.hub.publish_audio(vec![0xFF; AUDIO_PACKET_BYTES]);
+        assert!(host.hub.shared.lock().unwrap().audio.is_empty());
+    }
+
+    #[test]
+    fn host_v3_new_viewer_skips_audio_backlog() {
+        let mut host = start_host_inner(test_config(555_002), false).unwrap();
+        // Audio publié avant la connexion : ne doit pas être rejoué en retard.
+        for _ in 0..MAX_AUDIO_QUEUE + 3 {
+            host.hub.publish_audio(vec![0xAA; AUDIO_PACKET_BYTES]);
+        }
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_version(&mut writer, PROTOCOL_VERSION_AUDIO, 555_002).unwrap();
+        let mut reader = BufReader::new(stream);
+        let (status, _name) = read_server_hello(&mut reader).unwrap();
+        assert_eq!(status, STATUS_OK);
+        wait_for_viewers(&host, 1);
+
+        let fresh = vec![0xBBu8; AUDIO_PACKET_BYTES];
+        host.hub.publish_audio(fresh.clone());
+        let PacketHeader::Audio(audio) = read_packet_header(&mut reader).unwrap() else {
+            panic!("paquet audio frais attendu");
+        };
+        assert_eq!(audio.payload_len as usize, AUDIO_PACKET_BYTES);
+        assert_eq!(
+            read_audio_payload(&mut reader, audio.payload_len as usize).unwrap(),
+            fresh
+        );
         host.stop();
     }
 

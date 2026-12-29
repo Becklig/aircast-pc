@@ -8,7 +8,7 @@ Unicode true
   !define ROOT "."
 !endif
 !ifndef VERSION
-  !define VERSION "1.4.1"
+  !define VERSION "1.4.2"
 !endif
 !ifndef OUTFILE
   !define OUTFILE "${ROOT}/dist/AirCast-PC-${VERSION}-Windows-x64-Setup.exe"

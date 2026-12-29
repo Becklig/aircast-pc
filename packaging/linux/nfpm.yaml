@@ -1,5 +1,5 @@
 # Configuration nFPM pour générer les paquets .deb et .rpm d'AirCast PC.
-# Variables attendues : ROOT (racine du dépôt), VERSION (ex. 1.4.1).
+# Variables attendues : ROOT (racine du dépôt), VERSION (ex. 1.4.2).
 name: aircast-pc
 arch: amd64
 platform: linux
