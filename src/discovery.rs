@@ -142,7 +142,8 @@ impl DiscoveryHandle {
         let now = Instant::now();
         let mut guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, entry| now.duration_since(entry.seen) <= HOST_TIMEOUT);
-        let mut hosts: Vec<DiscoveredHost> = guard.values().map(|entry| entry.host.clone()).collect();
+        let mut hosts: Vec<DiscoveredHost> =
+            guard.values().map(|entry| entry.host.clone()).collect();
         hosts.sort_by(|a, b| {
             a.name
                 .to_lowercase()
@@ -175,10 +176,7 @@ fn broadcast_targets(port: u16) -> Vec<SocketAddr> {
             targets.push(addr);
         }
     };
-    push(SocketAddr::new(
-        IpAddr::V4(Ipv4Addr::BROADCAST),
-        port,
-    ));
+    push(SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port));
     if let Ok(interfaces) = if_addrs::get_if_addrs() {
         for iface in interfaces {
             if iface.is_loopback() {
@@ -204,8 +202,7 @@ pub fn start_discovery() -> DiscoveryHandle {
 
 fn start_discovery_on(port: u16) -> DiscoveryHandle {
     let stop = Arc::new(AtomicBool::new(false));
-    let hosts: Arc<Mutex<HashMap<SocketAddr, HostEntry>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let hosts: Arc<Mutex<HashMap<SocketAddr, HostEntry>>> = Arc::new(Mutex::new(HashMap::new()));
     let thread_stop = stop.clone();
     let thread_hosts = hosts.clone();
     let targets = broadcast_targets(port);
@@ -235,9 +232,8 @@ fn start_discovery_on(port: u16) -> DiscoveryHandle {
                     Ok((len, source)) => {
                         if let IpAddr::V4(ip) = source.ip() {
                             if let Some(host) = decode_advertisement(&buffer[..len], ip) {
-                                let mut guard = thread_hosts
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
+                                let mut guard =
+                                    thread_hosts.lock().unwrap_or_else(|e| e.into_inner());
                                 guard.insert(
                                     SocketAddr::new(IpAddr::V4(ip), host.port),
                                     HostEntry {
@@ -284,10 +280,11 @@ mod tests {
     fn rejects_invalid_advertisements() {
         assert!(decode_advertisement(b"n'importe quoi", Ipv4Addr::LOCALHOST).is_none());
         assert!(decode_advertisement(b"AIRC-HOST-1\n{", Ipv4Addr::LOCALHOST).is_none());
-        assert!(
-            decode_advertisement(b"AIRC-HOST-1\n{\"name\":\"x\",\"port\":0}", Ipv4Addr::LOCALHOST)
-                .is_none()
-        );
+        assert!(decode_advertisement(
+            b"AIRC-HOST-1\n{\"name\":\"x\",\"port\":0}",
+            Ipv4Addr::LOCALHOST
+        )
+        .is_none());
     }
 
     #[test]
@@ -295,13 +292,9 @@ mod tests {
         let responder_socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         let responder_addr = responder_socket.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let handle = spawn_responder_on(
-            responder_socket,
-            47800,
-            "PC Test".to_string(),
-            stop.clone(),
-        )
-        .unwrap();
+        let handle =
+            spawn_responder_on(responder_socket, 47800, "PC Test".to_string(), stop.clone())
+                .unwrap();
 
         let client = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         client

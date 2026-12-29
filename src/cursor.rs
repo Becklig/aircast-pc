@@ -36,13 +36,7 @@ mod platform {
             Self { connection }
         }
 
-        pub fn composite(
-            &mut self,
-            rgba: &mut [u8],
-            width: u32,
-            height: u32,
-            origin: (i32, i32),
-        ) {
+        pub fn composite(&mut self, rgba: &mut [u8], width: u32, height: u32, origin: (i32, i32)) {
             let Some((connection, screen_num)) = self.connection.as_mut() else {
                 return;
             };
@@ -86,7 +80,9 @@ mod platform {
 
         #[test]
         fn blends_premultiplied_pixels_and_clips_edges() {
-            let mut dst = vec![10u8, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255];
+            let mut dst = vec![
+                10u8, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255,
+            ];
             // Curseur 2x1 rouge opaque à moitié (alpha 128 prémultiplié :
             // rouge = 128), positionné à x = -1 puis x = 1.
             let src = [0x80_80_00_00u32, 0x80_80_00_00u32];
@@ -130,10 +126,8 @@ mod platform {
                 let index = ((y as u32 * dst_width + x as u32) * 4) as usize;
                 let inv = 255 - a;
                 dst[index] = (sr + (dst[index] as u32 * inv + 127) / 255).min(255) as u8;
-                dst[index + 1] =
-                    (sg + (dst[index + 1] as u32 * inv + 127) / 255).min(255) as u8;
-                dst[index + 2] =
-                    (sb + (dst[index + 2] as u32 * inv + 127) / 255).min(255) as u8;
+                dst[index + 1] = (sg + (dst[index + 1] as u32 * inv + 127) / 255).min(255) as u8;
+                dst[index + 2] = (sb + (dst[index + 2] as u32 * inv + 127) / 255).min(255) as u8;
                 dst[index + 3] = 255;
             }
         }
@@ -145,11 +139,11 @@ mod platform {
     use std::ffi::c_void;
     use std::mem::size_of;
     use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC,
-        GetDIBits, GetObjectW, ReleaseDC, HBITMAP, HGDIOBJ,
+        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HICON, ICONINFO,
+        GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, HICON, ICONINFO,
     };
 
     struct CursorImage {
@@ -171,13 +165,7 @@ mod platform {
             Self { cached: None }
         }
 
-        pub fn composite(
-            &mut self,
-            rgba: &mut [u8],
-            width: u32,
-            height: u32,
-            origin: (i32, i32),
-        ) {
+        pub fn composite(&mut self, rgba: &mut [u8], width: u32, height: u32, origin: (i32, i32)) {
             let mut info = CURSORINFO {
                 cbSize: size_of::<CURSORINFO>() as u32,
                 ..Default::default()
@@ -214,7 +202,9 @@ mod platform {
         }
     }
 
-    fn load_cursor(cursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR) -> Option<CursorImage> {
+    fn load_cursor(
+        cursor: windows::Win32::UI::WindowsAndMessaging::HCURSOR,
+    ) -> Option<CursorImage> {
         let mut icon = ICONINFO::default();
         unsafe { GetIconInfo(HICON(cursor.0), &mut icon) }.ok()?;
         let result = (|| {
@@ -337,7 +327,10 @@ mod platform {
     }
 }
 
-#[cfg(not(any(all(target_os = "linux", not(target_env = "ohos")), target_os = "windows")))]
+#[cfg(not(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "windows"
+)))]
 mod platform {
     pub struct Overlay;
 
@@ -346,7 +339,14 @@ mod platform {
             Self
         }
 
-        pub fn composite(&mut self, _rgba: &mut [u8], _width: u32, _height: u32, _origin: (i32, i32)) {}
+        pub fn composite(
+            &mut self,
+            _rgba: &mut [u8],
+            _width: u32,
+            _height: u32,
+            _origin: (i32, i32),
+        ) {
+        }
     }
 }
 

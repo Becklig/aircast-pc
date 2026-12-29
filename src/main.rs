@@ -7,6 +7,7 @@ mod discovery;
 mod host;
 mod net;
 mod protocol;
+mod settings;
 mod update;
 mod viewer;
 

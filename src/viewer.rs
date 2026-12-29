@@ -478,7 +478,10 @@ mod tests {
             let mut hello = [0u8; 10];
             use std::io::Read;
             first.read_exact(&mut hello).unwrap();
-            assert_eq!(u16::from_be_bytes([hello[4], hello[5]]), PROTOCOL_VERSION_ACK);
+            assert_eq!(
+                u16::from_be_bytes([hello[4], hello[5]]),
+                PROTOCOL_VERSION_ACK
+            );
             // Ancien hôte : il refuse la version 2 en fermant la connexion.
             drop(first);
 

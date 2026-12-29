@@ -131,8 +131,7 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
 
 /// Liste les fenêtres partageables (applications ouvertes).
 pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
-    let windows = Window::all()
-        .map_err(|e| format!("Impossible de lister les fenêtres : {e}"))?;
+    let windows = Window::all().map_err(|e| format!("Impossible de lister les fenêtres : {e}"))?;
     let own_pid = std::process::id();
     let mut infos = Vec::new();
     for window in &windows {
@@ -320,11 +319,7 @@ impl<'a, F> FramePipeline<'a, F>
 where
     F: Fn(u64, u32, u32, Vec<u8>),
 {
-    fn new(
-        config: &'a CaptureConfig,
-        status: &'a Mutex<CaptureStatus>,
-        on_frame: &'a F,
-    ) -> Self {
+    fn new(config: &'a CaptureConfig, status: &'a Mutex<CaptureStatus>, on_frame: &'a F) -> Self {
         let overlay = if config.show_cursor {
             Some(CursorOverlay::new())
         } else {
@@ -504,41 +499,39 @@ where
     let mut last_accepted: Option<Instant> = None;
     let mut pipeline = FramePipeline::new(config, status, on_frame);
 
-    let result: Result<(), String> = (|| {
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                break Ok(());
-            }
-            let frame = match frames.recv_timeout(Duration::from_millis(150)) {
-                Ok(frame) => frame,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    pipeline.update_stats();
-                    continue;
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    if stop.load(Ordering::Relaxed) {
-                        break Ok(());
-                    }
-                    break Err("La capture vidéo s'est interrompue.".to_string());
-                }
-            };
-
-            let now = Instant::now();
-            if let Some(previous) = last_accepted {
-                if now.duration_since(previous) < accept_interval {
-                    recycle(frame.raw);
-                    continue;
-                }
-            }
-            last_accepted = Some(now);
-
-            let mut raw = frame.raw;
-            if let Err(error) = pipeline.process(&mut raw, frame.width, frame.height, origin) {
-                recycle(raw);
-                return Err(error);
-            }
-            recycle(raw);
+    let result: Result<(), String> = (|| loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
         }
+        let frame = match frames.recv_timeout(Duration::from_millis(150)) {
+            Ok(frame) => frame,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                pipeline.update_stats();
+                continue;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if stop.load(Ordering::Relaxed) {
+                    break Ok(());
+                }
+                break Err("La capture vidéo s'est interrompue.".to_string());
+            }
+        };
+
+        let now = Instant::now();
+        if let Some(previous) = last_accepted {
+            if now.duration_since(previous) < accept_interval {
+                recycle(frame.raw);
+                continue;
+            }
+        }
+        last_accepted = Some(now);
+
+        let mut raw = frame.raw;
+        if let Err(error) = pipeline.process(&mut raw, frame.width, frame.height, origin) {
+            recycle(raw);
+            return Err(error);
+        }
+        recycle(raw);
     })();
 
     let _ = recorder.stop();
@@ -561,8 +554,8 @@ where
     xcap::set_image_capture_cursors(config.show_cursor);
 
     let result = (|| {
-        let windows = Window::all()
-            .map_err(|e| format!("Impossible de lister les fenêtres : {e}"))?;
+        let windows =
+            Window::all().map_err(|e| format!("Impossible de lister les fenêtres : {e}"))?;
         let window = windows
             .into_iter()
             .find(|window| window.id().ok() == Some(window_id))

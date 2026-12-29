@@ -208,11 +208,7 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
 
     // Répond aux recherches automatiques des spectateurs du réseau local.
     let discovery_thread = if with_capture {
-        discovery::spawn_responder(
-            bound_port,
-            config.device_name.clone(),
-            stop.clone(),
-        )
+        discovery::spawn_responder(bound_port, config.device_name.clone(), stop.clone())
     } else {
         None
     };
@@ -294,7 +290,9 @@ fn serve_client(
     if version >= PROTOCOL_VERSION_ACK {
         // Version 2 : lecture des accusés de réception avec un délai court
         // pour pouvoir s'arrêter proprement.
-        reader.get_ref().set_read_timeout(Some(Duration::from_millis(200)))?;
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(200)))?;
         serve_client_acked(&mut reader, &mut writer, hub, stop)
     } else {
         serve_client_continuous(&mut writer, hub, stop)
@@ -434,8 +432,8 @@ fn serve_client_acked(
 mod tests {
     use super::*;
     use crate::protocol::{
-        read_frame_header, read_frame_payload, read_server_hello, write_ack,
-        write_client_hello, write_client_hello_version, PROTOCOL_VERSION_ACK,
+        read_frame_header, read_frame_payload, read_server_hello, write_ack, write_client_hello,
+        write_client_hello_version, PROTOCOL_VERSION_ACK,
     };
 
     fn test_config(code: u32) -> HostConfig {

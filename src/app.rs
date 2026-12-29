@@ -1,12 +1,11 @@
 //! Interface graphique (egui / eframe) d'AirCast PC.
 
-use crate::capture::{
-    self, CaptureConfig, CaptureState, CaptureStatus, MonitorInfo, WindowInfo,
-};
+use crate::capture::{self, CaptureConfig, CaptureState, CaptureStatus, MonitorInfo, WindowInfo};
 use crate::discovery::{self, DiscoveredHost, DiscoveryHandle};
 use crate::host::{start_host, HostConfig, HostHandle};
 use crate::net;
-use crate::protocol::{self, display_code, format_code, parse_code, random_code};
+use crate::protocol::{display_code, parse_code, random_code};
+use crate::settings::{self, Settings};
 use crate::update::{self, CheckOutcome, InstallOutcome, ReleaseInfo, UpdateMsg};
 use crate::viewer::{connect_viewer, resolve_address, ViewerEvent, ViewerHandle};
 use eframe::egui::{
@@ -16,17 +15,20 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-const BG: Color32 = Color32::from_rgb(10, 14, 26);
-const HEADER_BG: Color32 = Color32::from_rgb(13, 19, 35);
-const CARD: Color32 = Color32::from_rgb(19, 26, 44);
-const CARD_SOFT: Color32 = Color32::from_rgb(28, 37, 60);
-const FIELD_BG: Color32 = Color32::from_rgb(11, 17, 32);
-const BORDER: Color32 = Color32::from_rgb(42, 54, 82);
-const TEXT: Color32 = Color32::from_rgb(233, 238, 248);
-const MUTED: Color32 = Color32::from_rgb(147, 160, 184);
-const ACCENT: Color32 = Color32::from_rgb(79, 140, 255);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(34, 52, 92);
-const SUCCESS: Color32 = Color32::from_rgb(56, 211, 159);
+const BG: Color32 = Color32::from_rgb(14, 21, 31);
+const SIDEBAR_BG: Color32 = Color32::from_rgb(17, 25, 36);
+const HEADER_BG: Color32 = Color32::from_rgb(20, 28, 39);
+const CARD: Color32 = Color32::from_rgb(22, 31, 43);
+const CARD_SOFT: Color32 = Color32::from_rgb(30, 41, 57);
+const FIELD_BG: Color32 = Color32::from_rgb(16, 23, 34);
+const BORDER: Color32 = Color32::from_rgb(38, 52, 70);
+const BORDER_SOFT: Color32 = Color32::from_rgb(30, 41, 56);
+const TEXT: Color32 = Color32::from_rgb(233, 238, 247);
+const MUTED: Color32 = Color32::from_rgb(140, 155, 177);
+const ACCENT: Color32 = Color32::from_rgb(65, 121, 230);
+const ACCENT_SOFT: Color32 = Color32::from_rgb(32, 51, 86);
+const SELECTED_BG: Color32 = Color32::from_rgb(30, 45, 68);
+const SUCCESS: Color32 = Color32::from_rgb(62, 207, 142);
 const DANGER: Color32 = Color32::from_rgb(255, 107, 107);
 const DANGER_BG: Color32 = Color32::from_rgb(52, 24, 34);
 const DANGER_BORDER: Color32 = Color32::from_rgb(130, 58, 70);
@@ -44,6 +46,7 @@ const MAX_WIDTH_OPTIONS: [(u32, &str); 5] = [
 enum Tab {
     Share,
     Watch,
+    Settings,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,6 +119,7 @@ pub struct AirCastApp {
     texture: Option<egui::TextureHandle>,
     texture_size: [usize; 2],
     fullscreen: bool,
+    focus_code: bool,
     // Statistiques de réception
     rx_window_start: Instant,
     rx_window_frames: u64,
@@ -125,10 +129,17 @@ pub struct AirCastApp {
     rx_last_res: Option<(u32, u32)>,
     // Retour visuel des boutons « Copier »
     copied_at: Option<(Instant, String)>,
+    // Réglages généraux
+    check_updates_on_start: bool,
+    autostart_enabled: bool,
+    autostart_error: Option<String>,
+    settings_saved_at: Option<Instant>,
+    settings_error: Option<String>,
     // Mises à jour
     update_state: UpdateState,
     update_rx: Option<Receiver<UpdateMsg>>,
     update_generation: u64,
+    update_checked_at: Option<Instant>,
     show_update_dialog: bool,
     ctx_handle: egui::Context,
 }
@@ -138,6 +149,11 @@ impl AirCastApp {
         let ctx = cc.egui_ctx.clone();
         setup_style(&ctx);
 
+        let loaded = if cfg!(test) {
+            Settings::default()
+        } else {
+            Settings::load()
+        };
         let mut app = Self {
             tab: Tab::Share,
             monitors: Vec::new(),
@@ -147,11 +163,11 @@ impl AirCastApp {
             window_error: None,
             selected_window: None,
             share_window: false,
-            fps: 30,
-            quality: 70,
-            max_width: 1280,
-            show_cursor: false,
-            port: protocol::DEFAULT_PORT,
+            fps: loaded.fps,
+            quality: loaded.quality,
+            max_width: loaded.max_width,
+            show_cursor: loaded.show_cursor,
+            port: loaded.port,
             code: random_code(),
             host: None,
             host_error: None,
@@ -168,6 +184,7 @@ impl AirCastApp {
             texture: None,
             texture_size: [0, 0],
             fullscreen: false,
+            focus_code: false,
             rx_window_start: Instant::now(),
             rx_window_frames: 0,
             rx_window_bytes: 0,
@@ -175,20 +192,67 @@ impl AirCastApp {
             rx_kbps: 0.0,
             rx_last_res: None,
             copied_at: None,
+            check_updates_on_start: loaded.check_updates_on_start,
+            autostart_enabled: if cfg!(test) {
+                false
+            } else {
+                settings::autostart_enabled()
+            },
+            autostart_error: None,
+            settings_saved_at: None,
+            settings_error: None,
             update_state: UpdateState::Idle,
             update_rx: None,
             update_generation: 0,
+            update_checked_at: None,
             show_update_dialog: false,
             ctx_handle: ctx,
         };
         app.refresh_monitors();
         app.refresh_windows();
-        // Vérification silencieuse au démarrage : le bouton du bandeau
-        // signale une éventuelle nouvelle version sans interrompre l'utilisateur.
-        if !cfg!(test) {
+        // Vérification silencieuse au démarrage : le bandeau signale une
+        // éventuelle nouvelle version sans interrompre l'utilisateur.
+        if !cfg!(test) && app.check_updates_on_start {
             app.start_update_check();
         }
         app
+    }
+
+    fn current_settings(&self) -> Settings {
+        Settings {
+            fps: self.fps,
+            quality: self.quality,
+            max_width: self.max_width,
+            show_cursor: self.show_cursor,
+            port: self.port,
+            check_updates_on_start: self.check_updates_on_start,
+        }
+    }
+
+    fn save_settings(&mut self) -> bool {
+        match self.current_settings().save() {
+            Ok(()) => {
+                self.settings_error = None;
+                self.settings_saved_at = Some(Instant::now());
+                true
+            }
+            Err(message) => {
+                self.settings_error = Some(message);
+                false
+            }
+        }
+    }
+
+    fn reset_settings(&mut self) {
+        let defaults = Settings::default();
+        self.fps = defaults.fps;
+        self.quality = defaults.quality;
+        self.max_width = defaults.max_width;
+        self.show_cursor = defaults.show_cursor;
+        self.port = defaults.port;
+        self.check_updates_on_start = defaults.check_updates_on_start;
+        self.settings_saved_at = None;
+        self.settings_error = None;
     }
 
     fn refresh_monitors(&mut self) {
@@ -246,9 +310,8 @@ impl AirCastApp {
             match self.selected_window {
                 Some(id) => Some(id),
                 None => {
-                    self.host_error = Some(
-                        "Choisissez une fenêtre à partager dans la liste.".to_string(),
-                    );
+                    self.host_error =
+                        Some("Choisissez une fenêtre à partager dans la liste.".to_string());
                     return;
                 }
             }
@@ -430,6 +493,7 @@ impl AirCastApp {
                         continue;
                     }
                     finished = true;
+                    self.update_checked_at = Some(Instant::now());
                     self.update_state = match result {
                         Ok(CheckOutcome::UpToDate { latest }) => UpdateState::UpToDate { latest },
                         Ok(CheckOutcome::Available(release)) => UpdateState::Available(release),
@@ -478,55 +542,13 @@ impl AirCastApp {
         }
     }
 
-    fn update_button(&mut self, ui: &mut egui::Ui) {
-        let available_version = match &self.update_state {
-            UpdateState::Available(release) => Some(release.version.clone()),
-            _ => None,
-        };
-        let checking = matches!(self.update_state, UpdateState::Checking);
-        let (label, fill, stroke, color) = match &available_version {
-            Some(version) => (
-                format!("Mise à jour {version}"),
-                ACCENT,
-                Stroke::NONE,
-                Color32::WHITE,
-            ),
-            None if checking => (
-                "Vérification…".to_string(),
-                Color32::TRANSPARENT,
-                Stroke::new(1.0, BORDER),
-                MUTED,
-            ),
-            None => (
-                "Mises à jour".to_string(),
-                Color32::TRANSPARENT,
-                Stroke::new(1.0, BORDER),
-                MUTED,
-            ),
-        };
-        let button = egui::Button::new(RichText::new(label).size(13.0).strong().color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(10))
-            .min_size(Vec2::new(0.0, 34.0));
-        if ui.add(button).clicked() {
-            self.show_update_dialog = true;
-            if matches!(
-                self.update_state,
-                UpdateState::Idle | UpdateState::Failed { .. }
-            ) {
-                self.start_update_check();
-            }
-        }
-    }
-
     fn show_update_dialog(&mut self, ctx: &egui::Context) {
         let mut open = self.show_update_dialog;
         egui::Window::new("Mise à jour")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::RIGHT_TOP, [-24.0, 72.0])
+            .anchor(egui::Align2::RIGHT_TOP, [-24.0, 70.0])
             .default_width(460.0)
             .show(ctx, |ui| {
                 self.update_dialog_contents(ui);
@@ -725,24 +747,27 @@ impl AirCastApp {
         }
     }
 
-    fn copy_button(&mut self, ui: &mut egui::Ui, value: &str, label: &str) {
-        let copied = self
-            .copied_at
-            .as_ref()
-            .is_some_and(|(_, copied_value)| copied_value == value);
-        let text = if copied { "Copié !" } else { label };
-        let button = egui::Button::new(RichText::new(text).size(12.5).color(if copied {
-            SUCCESS
-        } else {
-            TEXT
-        }))
-        .fill(CARD_SOFT)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(72.0, 28.0));
-        if ui.add(button).clicked() {
-            ui.ctx().copy_text(value.to_string());
-            self.copied_at = Some((Instant::now(), value.to_string()));
+    fn show_update_badge(&mut self, ui: &mut egui::Ui) {
+        let version = match &self.update_state {
+            UpdateState::Available(release) => Some(release.version.clone()),
+            _ => None,
+        };
+        if let Some(version) = version {
+            let label = format!("Mise à jour {version}");
+            if painted_button(
+                ui,
+                &label,
+                Some(Icon::Download),
+                ACCENT,
+                Stroke::NONE,
+                Color32::WHITE,
+                Vec2::new(148.0, 32.0),
+                12.5,
+            )
+            .clicked()
+            {
+                self.show_update_dialog = true;
+            }
         }
     }
 
@@ -751,135 +776,385 @@ impl AirCastApp {
             .frame(
                 Frame::new()
                     .fill(HEADER_BG)
-                    .inner_margin(Margin::symmetric(24, 12))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(26, 36, 60))),
+                    .inner_margin(Margin::symmetric(18, 10))
+                    .stroke(Stroke::new(1.0, BORDER_SOFT)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), egui::Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
                     draw_logo(ui.painter(), rect);
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
-                        ui.label(RichText::new("AirCast PC").size(21.0).strong().color(TEXT));
+                        ui.label(RichText::new("AirCast PC").size(18.5).strong().color(TEXT));
                         ui.label(
-                            RichText::new("Partage d'écran sur le réseau local")
-                                .size(12.0)
+                            RichText::new("Partage d'écran local")
+                                .size(11.0)
                                 .color(MUTED),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.tab_button(ui, Tab::Watch, "Regarder un écran");
-                        self.tab_button(ui, Tab::Share, "Partager mon écran");
-                        ui.add_space(2.0);
-                        self.update_button(ui);
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
+                        draw_icon(
+                            ui.painter(),
+                            Icon::Wifi,
+                            rect.center(),
+                            18.0,
+                            if self.host.is_some() { SUCCESS } else { MUTED },
+                        );
+                        ui.add_space(4.0);
+                        self.show_update_badge(ui);
                     });
                 });
             });
     }
 
-    fn tab_button(&mut self, ui: &mut egui::Ui, tab: Tab, label: &str) {
+    fn show_sidebar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("sidebar")
+            .exact_size(150.0)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(SIDEBAR_BG)
+                    .inner_margin(Margin::symmetric(10, 14))
+                    .stroke(Stroke::new(1.0, BORDER_SOFT)),
+            )
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                self.sidebar_item(ui, Tab::Share, "Partager", Icon::Monitor);
+                ui.add_space(6.0);
+                self.sidebar_item(ui, Tab::Watch, "Regarder", Icon::MonitorPlay);
+                ui.add_space(6.0);
+                self.sidebar_item(ui, Tab::Settings, "Réglages", Icon::Gear);
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("v{}", update::CURRENT_VERSION))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                });
+            });
+    }
+
+    fn sidebar_item(&mut self, ui: &mut egui::Ui, tab: Tab, label: &str, icon: Icon) {
         let selected = self.tab == tab;
-        let button =
-            egui::Button::new(RichText::new(label).size(14.5).strong().color(if selected {
-                Color32::WHITE
-            } else {
-                MUTED
-            }))
-            .fill(if selected {
-                ACCENT
-            } else {
-                Color32::TRANSPARENT
-            })
-            .stroke(if selected {
-                Stroke::NONE
-            } else {
-                Stroke::new(1.0, BORDER)
-            })
-            .corner_radius(CornerRadius::same(10))
-            .min_size(Vec2::new(172.0, 38.0));
-        if ui.add(button).clicked() && !selected {
-            self.tab = tab;
-            if tab != Tab::Watch && self.fullscreen {
-                let ctx = self.ctx_handle.clone();
-                self.set_fullscreen(&ctx, false);
-            }
+        let size = Vec2::new(ui.available_width(), 64.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        let hovered = response.hovered();
+        let bg = if selected {
+            SELECTED_BG
+        } else if hovered {
+            Color32::from_rgb(24, 34, 49)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let painter = ui.painter();
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(10), bg);
+        }
+        let icon_color = if selected { ACCENT } else { MUTED };
+        draw_icon(
+            painter,
+            icon,
+            egui::pos2(rect.center().x, rect.top() + 22.0),
+            19.0,
+            icon_color,
+        );
+        painter.text(
+            egui::pos2(rect.center().x, rect.top() + 47.0),
+            egui::Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
+            if selected { Color32::WHITE } else { MUTED },
+        );
+        if response.clicked() && !selected {
+            self.switch_tab(tab);
+        }
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab != Tab::Watch && self.fullscreen {
+            let ctx = self.ctx_handle.clone();
+            self.set_fullscreen(&ctx, false);
         }
     }
 
     fn show_share(&mut self, ui: &mut egui::Ui) {
+        page_heading(ui, "PARTAGER MON ÉCRAN", "Diffuser votre écran", None);
         let sharing = self.host.is_some();
         let total_width = ui.available_width();
         let gap = 16.0;
-        let left_width = ((total_width - gap) * 0.53).max(320.0);
+        let left_width = ((total_width - gap) * 0.46).max(300.0);
         let right_width = (total_width - gap - left_width).max(300.0);
 
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(left_width);
-                self.share_settings_card(ui, sharing);
+                self.share_code_card(ui, sharing);
             });
             ui.add_space(gap);
             ui.vertical(|ui| {
                 ui.set_width(right_width);
-                self.share_connection_card(ui, sharing);
+                self.share_settings_card(ui, sharing);
             });
+        });
+    }
+
+    fn share_code_card(&mut self, ui: &mut egui::Ui, sharing: bool) {
+        let host_view = self.host.as_ref().map(|host| HostViewInfo {
+            port: host.port(),
+            code: host.code(),
+            viewers: host.viewers(),
+            status: host.capture_status(),
+            frames_sent: host.frames_sent(),
+            bytes_sent: host.bytes_sent(),
+        });
+        let port = host_view
+            .as_ref()
+            .map(|host| host.port)
+            .unwrap_or(self.port);
+        let code = host_view
+            .as_ref()
+            .map(|host| host.code)
+            .unwrap_or(self.code);
+        let addresses = net::local_ipv4_addresses();
+        let primary_address = addresses
+            .first()
+            .map(|ip| format!("{ip}:{port}"))
+            .unwrap_or_else(|| format!("127.0.0.1:{port}"));
+
+        card(ui, |ui| {
+            card_title(ui, "Code de sécurité & Adresse");
+            ui.add_space(10.0);
+
+            Frame::new()
+                .fill(FIELD_BG)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("CODE DE SÉCURITÉ")
+                                .size(11.0)
+                                .strong()
+                                .color(MUTED)
+                                .extra_letter_spacing(1.4),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(display_code(code))
+                                .font(FontId::monospace(36.0))
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(!sharing, |ui| {
+                            if painted_button(
+                                ui,
+                                "Régénérer",
+                                Some(Icon::Refresh),
+                                CARD_SOFT,
+                                Stroke::new(1.0, BORDER),
+                                TEXT,
+                                Vec2::new(126.0, 28.0),
+                                12.5,
+                            )
+                            .clicked()
+                            {
+                                self.code = random_code();
+                            }
+                        });
+                    });
+                });
+
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("ADRESSE DE CE PC :")
+                    .size(11.0)
+                    .strong()
+                    .color(MUTED)
+                    .extra_letter_spacing(1.0),
+            );
+            ui.add_space(1.0);
+            ui.label(
+                RichText::new(&primary_address)
+                    .font(FontId::monospace(15.5))
+                    .strong()
+                    .color(TEXT),
+            );
+            if addresses.len() > 1 {
+                ui.label(
+                    RichText::new(format!("Autre adresse : {}:{}", addresses[1], port))
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            }
+            ui.add_space(6.0);
+            if painted_button(
+                ui,
+                "Copier",
+                Some(Icon::Copy),
+                CARD_SOFT,
+                Stroke::new(1.0, BORDER),
+                TEXT,
+                Vec2::new(ui.available_width(), 32.0),
+                13.0,
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(primary_address.clone());
+                self.copied_at = Some((Instant::now(), primary_address.clone()));
+            }
+
+            ui.add_space(12.0);
+            match &host_view {
+                Some(info) => {
+                    let (state_label, state_color) = match &info.status.state {
+                        CaptureState::Starting => ("Démarrage…", WARNING),
+                        CaptureState::Running { .. } => ("En diffusion", SUCCESS),
+                        CaptureState::Error(_) => ("Capture impossible", DANGER),
+                        CaptureState::Stopped => ("Arrêté", MUTED),
+                    };
+                    ui.horizontal(|ui| {
+                        status_pill(ui, state_label, state_color);
+                        ui.label(
+                            RichText::new(match info.viewers {
+                                0 => "En attente de connexion…".to_string(),
+                                1 => "1 spectateur connecté".to_string(),
+                                n => format!("{n} spectateurs connectés"),
+                            })
+                            .size(12.5)
+                            .color(if info.viewers > 0 {
+                                TEXT
+                            } else {
+                                MUTED
+                            }),
+                        );
+                    });
+                    match &info.status.state {
+                        CaptureState::Running { width, height } => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Envoi : {:.1} images/s · {:.0} kb/s · {}×{}",
+                                    info.status.fps, info.status.kbps, width, height
+                                ))
+                                .size(12.5)
+                                .color(MUTED),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Depuis le démarrage : {} images · {:.1} Mo envoyés",
+                                    info.frames_sent,
+                                    info.bytes_sent as f64 / 1_048_576.0
+                                ))
+                                .size(11.5)
+                                .color(MUTED),
+                            );
+                        }
+                        CaptureState::Starting => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Initialisation de la capture…")
+                                        .size(12.5)
+                                        .color(MUTED),
+                                );
+                            });
+                        }
+                        CaptureState::Error(message) => {
+                            ui.add_space(4.0);
+                            error_banner(ui, message);
+                            ui.label(
+                                RichText::new(
+                                    "Arrêtez le partage puis relancez-le après avoir résolu le problème.",
+                                )
+                                .size(11.5)
+                                .color(MUTED),
+                            );
+                        }
+                        CaptureState::Stopped => {}
+                    }
+                    ui.add_space(10.0);
+                    if painted_button(
+                        ui,
+                        "Arrêter le partage",
+                        Some(Icon::Stop),
+                        DANGER_BG,
+                        Stroke::new(1.0, DANGER_BORDER),
+                        Color32::from_rgb(255, 190, 190),
+                        Vec2::new(ui.available_width(), 42.0),
+                        15.0,
+                    )
+                    .clicked()
+                    {
+                        self.stop_host();
+                    }
+                }
+                None => {
+                    if painted_button(
+                        ui,
+                        "Démarrer le partage",
+                        Some(Icon::Play),
+                        ACCENT,
+                        Stroke::NONE,
+                        Color32::WHITE,
+                        Vec2::new(ui.available_width(), 44.0),
+                        15.0,
+                    )
+                    .clicked()
+                    {
+                        self.start_host();
+                    }
+                    ui.add_space(8.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Prêt à diffuser — En attente de connexion…")
+                                .size(11.5)
+                                .color(MUTED),
+                        );
+                    });
+                    if let Some(error) = &self.host_error {
+                        ui.add_space(8.0);
+                        error_banner(ui, error);
+                    }
+                }
+            }
         });
     }
 
     fn share_settings_card(&mut self, ui: &mut egui::Ui, sharing: bool) {
         card(ui, |ui| {
-            section_title(ui, "MON ÉCRAN");
-            ui.add_space(2.0);
+            card_title(ui, "Écran & Résolution");
+            ui.add_space(8.0);
             ui.add_enabled_ui(!sharing, |ui| {
-                ui.horizontal(|ui| {
-                    let label = ui.add_sized([138.0, 24.0], egui::Label::new("Source"));
-                    let source_label = if self.share_window {
-                        "Application (fenêtre)"
-                    } else {
-                        "Écran complet"
-                    };
-                    let combo = egui::ComboBox::from_id_salt("share-source")
-                        .selected_text(source_label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.share_window,
-                                false,
-                                "Écran complet",
-                            );
-                            ui.selectable_value(
-                                &mut self.share_window,
-                                true,
-                                "Application (fenêtre)",
-                            );
-                        });
-                    combo.response.labelled_by(label.id);
-                });
-            });
-
-            let target_label = if self.share_window {
-                "Fenêtre à partager"
-            } else {
-                "Écran à partager"
-            };
-            let target_label_id = ui
-                .horizontal(|ui| {
-                    let label = ui.label(RichText::new(target_label).size(13.5).color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_button(ui, "Actualiser") && !sharing {
-                            if self.share_window {
-                                self.refresh_windows();
-                            } else {
-                                self.refresh_monitors();
-                            }
-                        }
+                let source_label = field_label(ui, "Source :");
+                let source_combo = egui::ComboBox::from_id_salt("share-source")
+                    .width(ui.available_width())
+                    .selected_text(
+                        RichText::new(if self.share_window {
+                            "Application (fenêtre)"
+                        } else {
+                            "Écran complet"
+                        })
+                        .size(13.0),
+                    )
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.share_window, false, "Écran complet");
+                        ui.selectable_value(
+                            &mut self.share_window,
+                            true,
+                            "Application (fenêtre)",
+                        );
                     });
-                    label.id
-                })
-                .inner;
+                source_combo.response.labelled_by(source_label.id);
+                ui.add_space(6.0);
 
-            ui.add_enabled_ui(!sharing, |ui| {
                 if self.share_window {
+                    let window_label = field_label(ui, "Fenêtre à partager :");
                     let selected_label = self
                         .windows
                         .iter()
@@ -892,9 +1167,9 @@ impl AirCastApp {
                                 "Choisissez une fenêtre".to_string()
                             }
                         });
-                    let combo = egui::ComboBox::from_id_salt("window-select")
+                    let window_combo = egui::ComboBox::from_id_salt("window-select")
                         .width(ui.available_width())
-                        .selected_text(selected_label)
+                        .selected_text(RichText::new(selected_label).size(13.0))
                         .show_ui(ui, |ui| {
                             for window in &self.windows {
                                 ui.selectable_value(
@@ -904,8 +1179,37 @@ impl AirCastApp {
                                 );
                             }
                         });
-                    combo.response.labelled_by(target_label_id);
+                    window_combo.response.labelled_by(window_label.id);
+                    ui.add_space(4.0);
+                    if painted_button(
+                        ui,
+                        "Actualiser",
+                        Some(Icon::Refresh),
+                        CARD_SOFT,
+                        Stroke::new(1.0, BORDER),
+                        TEXT,
+                        Vec2::new(ui.available_width(), 30.0),
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        self.refresh_windows();
+                    }
+                    if let Some(error) = &self.window_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(error).size(12.0).color(DANGER));
+                    } else if self.windows.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Aucune fenêtre partageable détectée. Sous Linux Wayland, la capture de fenêtres dépend du compositeur (KDE Plasma la prend en charge).",
+                            )
+                            .size(11.5)
+                            .color(MUTED),
+                        );
+                    }
                 } else {
+                    let monitor_label = field_label(ui, "Écran à partager :");
                     let selected_label = self
                         .monitors
                         .iter()
@@ -918,9 +1222,9 @@ impl AirCastApp {
                             }
                         })
                         .unwrap_or_else(|| "Aucun écran détecté".to_string());
-                    let combo = egui::ComboBox::from_id_salt("monitor-select")
+                    let monitor_combo = egui::ComboBox::from_id_salt("monitor-select")
                         .width(ui.available_width())
-                        .selected_text(selected_label)
+                        .selected_text(RichText::new(selected_label).size(13.0))
                         .show_ui(ui, |ui| {
                             for monitor in &self.monitors {
                                 let label = if monitor.primary {
@@ -935,261 +1239,78 @@ impl AirCastApp {
                                 );
                             }
                         });
-                    combo.response.labelled_by(target_label_id);
-                }
-            });
-            if self.share_window {
-                if let Some(error) = &self.window_error {
+                    monitor_combo.response.labelled_by(monitor_label.id);
                     ui.add_space(4.0);
-                    ui.label(RichText::new(error).size(12.5).color(DANGER));
-                } else if self.windows.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Aucune fenêtre partageable détectée. Sous Linux Wayland, la capture de fenêtres dépend du compositeur (KDE Plasma la prend en charge).",
-                        )
-                        .size(12.0)
-                        .color(MUTED),
-                    );
+                    if painted_button(
+                        ui,
+                        "Actualiser",
+                        Some(Icon::Refresh),
+                        CARD_SOFT,
+                        Stroke::new(1.0, BORDER),
+                        TEXT,
+                        Vec2::new(ui.available_width(), 30.0),
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        self.refresh_monitors();
+                    }
+                    if let Some(error) = &self.monitor_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(error).size(12.0).color(DANGER));
+                    }
                 }
-            } else if let Some(error) = &self.monitor_error {
-                ui.add_space(4.0);
-                ui.label(RichText::new(error).size(12.5).color(DANGER));
-            }
 
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.label(RichText::new("Réglages de diffusion").size(14.0).strong());
-            ui.add_space(2.0);
-
-            ui.add_enabled_ui(!sharing, |ui| {
-                ui.horizontal(|ui| {
-                    let label = ui.add_sized([138.0, 24.0], egui::Label::new("Fluidité"));
-                    ui.spacing_mut().slider_width = (ui.available_width() - 92.0).max(90.0);
-                    ui.add(
-                        egui::Slider::new(&mut self.fps, 5..=60)
-                            .text("i/s")
-                            .trailing_fill(true),
-                    )
-                    .labelled_by(label.id);
-                });
-                ui.horizontal(|ui| {
-                    let label = ui.add_sized([138.0, 24.0], egui::Label::new("Qualité d'image"));
-                    ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(90.0);
-                    ui.add(
-                        egui::Slider::new(&mut self.quality, 30..=90)
-                            .text("%")
-                            .trailing_fill(true),
-                    )
-                    .labelled_by(label.id);
-                });
-                ui.horizontal(|ui| {
-                    let label = ui.add_sized([138.0, 24.0], egui::Label::new("Résolution max"));
-                    let combo = egui::ComboBox::from_id_salt("max-width-select")
-                        .selected_text(max_width_label(self.max_width))
-                        .show_ui(ui, |ui| {
-                            for (value, label) in MAX_WIDTH_OPTIONS {
-                                ui.selectable_value(&mut self.max_width, value, label);
-                            }
-                        });
-                    combo.response.labelled_by(label.id);
-                });
-                ui.checkbox(
-                    &mut self.show_cursor,
-                    RichText::new("Afficher le curseur de la souris").size(13.5),
-                );
-                ui.horizontal(|ui| {
-                    let label = ui.add_sized([138.0, 24.0], egui::Label::new("Port TCP"));
-                    ui.add(
-                        egui::DragValue::new(&mut self.port)
-                            .range(1024..=65535)
-                            .speed(1.0),
-                    )
-                    .labelled_by(label.id);
-                });
-            });
-
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Les réglages sont modifiables lorsque le partage est arrêté. Sous Linux Wayland, le système peut demander l'autorisation de partager l'écran ou la fenêtre au démarrage.",
-                )
-                .size(12.0)
-                .color(MUTED),
-            );
-        });
-    }
-
-    fn share_connection_card(&mut self, ui: &mut egui::Ui, _sharing: bool) {
-        let host_view = self.host.as_ref().map(|host| HostViewInfo {
-            port: host.port(),
-            code: host.code(),
-            viewers: host.viewers(),
-            status: host.capture_status(),
-            frames_sent: host.frames_sent(),
-            bytes_sent: host.bytes_sent(),
-        });
-
-        card(ui, |ui| {
-            let Some(info) = &host_view else {
-                section_title(ui, "CONNEXION");
-                ui.add_space(6.0);
-                ui.label(RichText::new("Prêt à partager ?").size(23.0).strong());
-                ui.label(
-                    RichText::new(
-                        "Démarrez le partage, puis saisissez l'adresse et le code ci-dessous dans l'onglet « Regarder un écran » de l'autre PC.",
-                    )
-                    .size(13.5)
-                    .color(MUTED),
-                );
-                ui.add_space(12.0);
-                code_box(ui, self.code);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Code de sécurité").size(12.5).color(MUTED));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_button(ui, "Régénérer") {
-                            self.code = random_code();
+                ui.add_space(8.0);
+                let resolution_label = field_label(ui, "Résolution max :");
+                let resolution_combo = egui::ComboBox::from_id_salt("max-width-select")
+                    .width(ui.available_width())
+                    .selected_text(RichText::new(max_width_label(self.max_width)).size(13.0))
+                    .show_ui(ui, |ui| {
+                        for (value, label) in MAX_WIDTH_OPTIONS {
+                            ui.selectable_value(&mut self.max_width, value, label);
                         }
                     });
-                });
-                ui.add_space(10.0);
-                ui.label(RichText::new("Adresse de ce PC").size(13.0).color(MUTED));
-                for ip in net::local_ipv4_addresses().iter().take(2) {
-                    ui.label(
-                        RichText::new(format!("{ip}:{}", self.port))
-                            .font(FontId::monospace(16.0))
-                            .strong(),
-                    );
-                }
-                if let Some(error) = &self.host_error {
-                    ui.add_space(10.0);
-                    error_banner(ui, error);
-                }
-                ui.add_space(14.0);
-                if primary_button(ui, "Démarrer le partage", true) {
-                    self.start_host();
-                }
-                return;
-            };
+                resolution_combo.response.labelled_by(resolution_label.id);
 
-            let (state_label, state_color) = match &info.status.state {
-                CaptureState::Starting => ("Démarrage…", WARNING),
-                CaptureState::Running { .. } => ("En diffusion", SUCCESS),
-                CaptureState::Error(_) => ("Capture impossible", DANGER),
-                CaptureState::Stopped => ("Arrêté", MUTED),
-            };
-            ui.horizontal(|ui| {
-                section_title(ui, "CONNEXION");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_pill(ui, state_label, state_color);
-                });
-            });
-            ui.add_space(10.0);
-            code_box(ui, info.code);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Code de sécurité à saisir sur l'autre PC")
-                        .size(12.5)
-                        .color(MUTED),
+                ui.add_space(8.0);
+                let mut fps = self.fps.clamp(5, 60);
+                let fps_label = format!("{fps} i/s");
+                slider_row(ui, "Fluidité :", &mut fps, 5..=60, fps_label);
+                self.fps = fps;
+                ui.add_space(4.0);
+                let mut quality = self.quality.clamp(30, 90) as u32;
+                let quality_label = format!("{quality} %");
+                slider_row(ui, "Qualité d'image :", &mut quality, 30..=90, quality_label);
+                self.quality = quality as u8;
+
+                ui.add_space(6.0);
+                painted_checkbox(
+                    ui,
+                    &mut self.show_cursor,
+                    "Afficher le curseur de la souris",
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.copy_button(ui, &format_code(info.code), "Copier");
-                });
-            });
-
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new("Adresse à saisir sur l'autre PC")
-                    .size(13.0)
-                    .color(MUTED),
-            );
-            let addresses = net::local_ipv4_addresses();
-            for (index, ip) in addresses.iter().enumerate() {
-                let address = format!("{ip}:{}", info.port);
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&address)
-                            .font(FontId::monospace(if index == 0 { 16.5 } else { 14.5 }))
-                            .strong(),
-                    );
+                    let port_label = ui.label(RichText::new("Port TCP").size(12.5).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.copy_button(ui, &address, "Copier");
+                        ui.add(
+                            egui::DragValue::new(&mut self.port)
+                                .range(1024..=65535)
+                                .speed(1.0),
+                        )
+                        .labelled_by(port_label.id);
                     });
                 });
-            }
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-
-            let viewer_color = if info.viewers > 0 { SUCCESS } else { MUTED };
-            ui.horizontal(|ui| {
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 4.0, viewer_color);
-                ui.label(
-                    RichText::new(match info.viewers {
-                        0 => "Aucun spectateur connecté".to_string(),
-                        1 => "1 spectateur connecté".to_string(),
-                        n => format!("{n} spectateurs connectés"),
-                    })
-                    .size(13.5)
-                    .color(if info.viewers > 0 { TEXT } else { MUTED }),
-                );
             });
-
-            match &info.status.state {
-                CaptureState::Running { width, height } => {
-                    ui.label(
-                        RichText::new(format!(
-                            "Envoi : {:.1} images/s · {:.0} kb/s · {}×{}",
-                            info.status.fps, info.status.kbps, width, height
-                        ))
-                        .size(13.0)
-                        .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "Depuis le démarrage : {} images · {:.1} Mo envoyés",
-                            info.frames_sent,
-                            info.bytes_sent as f64 / 1_048_576.0
-                        ))
-                        .size(12.0)
-                        .color(MUTED),
-                    );
-                }
-                CaptureState::Starting => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("Initialisation de la capture…")
-                                .size(13.0)
-                                .color(MUTED),
-                        );
-                    });
-                }
-                CaptureState::Error(message) => {
-                    ui.add_space(4.0);
-                    error_banner(ui, message);
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Arrêtez le partage puis relancez-le après avoir résolu le problème.",
-                        )
-                        .size(12.0)
-                        .color(MUTED),
-                    );
-                }
-                CaptureState::Stopped => {}
-            }
-
-            ui.add_space(12.0);
-            if danger_button(ui, "Arrêter le partage") {
-                self.stop_host();
-            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Sous Linux Wayland, le système peut demander l'autorisation de partager l'écran ou la fenêtre au démarrage.",
+                )
+                .size(11.5)
+                .color(MUTED),
+            );
         });
     }
 
@@ -1199,109 +1320,179 @@ impl AirCastApp {
             return;
         }
 
-        let card_width = ui.available_width().min(540.0);
+        let card_width = ui.available_width().min(640.0);
         let side_space = ((ui.available_width() - card_width) * 0.5).max(0.0);
-        ui.add_space(6.0);
         ui.horizontal_top(|ui| {
             ui.add_space(side_space);
             ui.vertical(|ui| {
                 ui.set_width(card_width);
+                page_heading(
+                    ui,
+                    "REGARDER UN ÉCRAN",
+                    "Rejoindre un partage",
+                    Some("Choisissez un PC détecté sur le réseau local ou saisissez l'adresse et le code de sécurité."),
+                );
+
                 card(ui, |ui| {
-                    section_title(ui, "REGARDER UN ÉCRAN");
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("Rejoindre un partage").size(23.0).strong());
-                    ui.label(
-                        RichText::new(
-                            "Choisissez un PC détecté sur le réseau local, ou saisissez son adresse, puis entrez le code de sécurité affiché sur ce PC.",
-                        )
-                        .size(13.5)
-                        .color(MUTED),
-                    );
-                    ui.add_space(12.0);
-
-                    if let ViewerStatus::Failed(message) = &self.viewer_status {
-                        error_banner(ui, message);
-                        ui.add_space(12.0);
-                    }
-
-                    ui.label(
-                        RichText::new("PC détectés sur le réseau local")
-                            .size(13.0)
-                            .color(MUTED),
-                    );
-                    ui.add_space(4.0);
+                    card_title(ui, "PC détectés sur le réseau local");
+                    ui.add_space(8.0);
                     if self.discovered_hosts.is_empty() {
                         Frame::new()
                             .fill(FIELD_BG)
                             .stroke(Stroke::new(1.0, BORDER))
                             .corner_radius(CornerRadius::same(9))
-                            .inner_margin(Margin::symmetric(12, 10))
+                            .inner_margin(Margin::symmetric(12, 12))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(
-                                        RichText::new(
-                                            "Recherche automatique des PC qui partagent leur écran…",
-                                        )
-                                        .size(12.5)
-                                        .color(MUTED),
-                                    );
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new("Recherche de PC en cours…")
+                                                .size(13.0)
+                                                .color(TEXT),
+                                        );
+                                        ui.label(
+                                            RichText::new(
+                                                "Recherche automatique sur le réseau local…",
+                                            )
+                                            .size(11.5)
+                                            .color(MUTED),
+                                        );
+                                    });
                                 });
                             });
                     } else {
-                        for host in &self.discovered_hosts {
-                            let address = host.address();
-                            let selected = self.address.trim() == address;
-                            let button = egui::Button::new(
-                                RichText::new(format!("{}  —  {}", host.name, address))
-                                    .size(13.5)
-                                    .strong()
-                                    .color(if selected {
-                                        Color32::WHITE
-                                    } else {
-                                        TEXT
-                                    }),
-                            )
-                            .fill(if selected { ACCENT_SOFT } else { FIELD_BG })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if selected { ACCENT } else { BORDER },
-                            ))
-                            .corner_radius(CornerRadius::same(9))
-                            .min_size(Vec2::new(ui.available_width(), 36.0));
-                            if ui.add(button).clicked() {
-                                self.address = address;
+                        let hosts = self.discovered_hosts.clone();
+                        egui::ScrollArea::vertical()
+                            .max_height(152.0)
+                            .show(ui, |ui| {
+                                for (index, host) in hosts.iter().enumerate() {
+                                    if index > 0 {
+                                        ui.add_space(5.0);
+                                    }
+                                    let address = host.address();
+                                    let selected = self.address.trim() == address;
+                                    Frame::new()
+                                        .fill(if selected { ACCENT_SOFT } else { FIELD_BG })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if selected { ACCENT } else { BORDER },
+                                        ))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(12, 7))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    ui.label(
+                                                        RichText::new(&host.name)
+                                                            .size(14.0)
+                                                            .strong()
+                                                            .color(TEXT),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(&address)
+                                                            .font(FontId::monospace(11.5))
+                                                            .color(MUTED),
+                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                                        let (dot, _) = ui.allocate_exact_size(
+                                                            Vec2::splat(8.0),
+                                                            egui::Sense::hover(),
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            dot.center(),
+                                                            3.0,
+                                                            SUCCESS,
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("Prêt à connecter")
+                                                                .size(11.5)
+                                                                .color(SUCCESS),
+                                                        );
+                                                    });
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if painted_button(
+                                                            ui,
+                                                            "Rejoindre",
+                                                            None,
+                                                            ACCENT,
+                                                            Stroke::NONE,
+                                                            Color32::WHITE,
+                                                            Vec2::new(88.0, 32.0),
+                                                            13.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.address = address.clone();
+                                                            if parse_code(&self.viewer_code)
+                                                                .is_some()
+                                                            {
+                                                                self.start_viewer();
+                                                            } else {
+                                                                self.focus_code = true;
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
+                            });
+                    }
+                });
+
+                ui.add_space(12.0);
+                card(ui, |ui| {
+                    card_title(ui, "Connexion manuelle");
+                    ui.add_space(8.0);
+                    if let ViewerStatus::Failed(message) = &self.viewer_status {
+                        error_banner(ui, message);
+                        ui.add_space(10.0);
+                    }
+
+                    let address_label = field_label(ui, "Adresse du partageur :");
+                    let mut copy_address = false;
+                    let address_response = ui
+                        .horizontal(|ui| {
+                            let response = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.address)
+                                        .hint_text("192.168.1.20:47800")
+                                        .font(FontId::monospace(14.0))
+                                        .desired_width((ui.available_width() - 42.0).max(80.0))
+                                        .margin(Margin::symmetric(10, 8)),
+                                )
+                                .labelled_by(address_label.id);
+                            if painted_icon_button(ui, Icon::Copy, 32.0, "Copier l'adresse") {
+                                copy_address = true;
                             }
+                            response
+                        })
+                        .inner;
+                    if copy_address {
+                        let address = self.address.trim().to_string();
+                        if !address.is_empty() {
+                            ui.ctx().copy_text(address.clone());
+                            self.copied_at = Some((Instant::now(), address));
                         }
                     }
-                    ui.add_space(12.0);
-
-                    let address_label =
-                        ui.label(RichText::new("Adresse du partageur").size(13.0).color(MUTED));
-                    let address_response = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.address)
-                                .hint_text("192.168.1.20:47800")
-                                .font(FontId::monospace(17.0))
-                                .desired_width(f32::INFINITY)
-                                .margin(Margin::symmetric(12, 10)),
-                        )
-                        .labelled_by(address_label.id);
-                    ui.add_space(10.0);
-                    let code_label = ui.label(
-                        RichText::new("Code de sécurité (6 chiffres)")
-                            .size(13.0)
-                            .color(MUTED),
-                    );
+                    ui.add_space(8.0);
+                    let code_label = field_label(ui, "Code de sécurité (6 chiffres) :");
                     let mut code_text = self.viewer_code.clone();
                     let code_response = ui
                         .add(
                             egui::TextEdit::singleline(&mut code_text)
                                 .hint_text("000000")
-                                .font(FontId::monospace(22.0))
+                                .font(FontId::monospace(18.0))
                                 .desired_width(f32::INFINITY)
-                                .margin(Margin::symmetric(12, 10)),
+                                .margin(Margin::symmetric(10, 8)),
                         )
                         .labelled_by(code_label.id);
                     if code_response.changed() {
@@ -1311,6 +1502,10 @@ impl AirCastApp {
                             .take(6)
                             .collect();
                     }
+                    if self.focus_code {
+                        code_response.request_focus();
+                        self.focus_code = false;
+                    }
 
                     let connecting = matches!(self.viewer_status, ViewerStatus::Connecting);
                     let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1319,7 +1514,7 @@ impl AirCastApp {
                             || address_response.lost_focus()
                             || code_response.lost_focus());
 
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
                     let clicked = primary_button(
                         ui,
                         if connecting {
@@ -1332,14 +1527,13 @@ impl AirCastApp {
                     if !connecting && (clicked || enter_pressed) {
                         self.start_viewer();
                     }
-
                     if connecting {
-                        ui.add_space(10.0);
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
                                 RichText::new("Connexion au partageur…")
-                                    .size(13.0)
+                                    .size(12.5)
                                     .color(MUTED),
                             );
                             if small_button(ui, "Annuler") {
@@ -1347,14 +1541,11 @@ impl AirCastApp {
                             }
                         });
                     }
-
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(
-                            "Le port 47800 est utilisé par défaut ; il peut être omis dans l'adresse.",
-                        )
-                        .size(12.0)
-                        .color(MUTED),
+                        RichText::new("Le port 47800 est utilisé par défaut ; il peut être omis dans l'adresse.")
+                            .size(11.5)
+                            .color(MUTED),
                     );
                 });
             });
@@ -1422,6 +1613,198 @@ impl AirCastApp {
         if response.double_clicked() {
             let ctx = self.ctx_handle.clone();
             self.set_fullscreen(&ctx, true);
+        }
+    }
+
+    fn show_settings(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        page_heading(
+            ui,
+            "RÉGLAGES",
+            "Options & Raccourcis",
+            Some(
+                "Personnalisez le comportement général de l'application et gérez les mises à jour.",
+            ),
+        );
+
+        card(ui, |ui| {
+            card_title(ui, "Options de l'application");
+            ui.add_space(5.0);
+            painted_checkbox(
+                ui,
+                &mut self.show_cursor,
+                "Afficher le curseur de la souris lors du partage",
+            );
+            let mut autostart = self.autostart_enabled;
+            if painted_checkbox(
+                ui,
+                &mut autostart,
+                "Lancer AirCast PC au démarrage de la session",
+            )
+            .changed()
+            {
+                match settings::set_autostart(autostart) {
+                    Ok(()) => {
+                        self.autostart_enabled = autostart;
+                        self.autostart_error = None;
+                    }
+                    Err(message) => {
+                        self.autostart_error = Some(message);
+                    }
+                }
+            }
+            if let Some(message) = &self.autostart_error {
+                ui.add_space(4.0);
+                error_banner(ui, message);
+            }
+            painted_checkbox(
+                ui,
+                &mut self.check_updates_on_start,
+                "Vérifier les mises à jour au démarrage",
+            );
+
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(5.0);
+            ui.label(
+                RichText::new("Raccourcis clavier")
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            ui.add_space(1.0);
+            shortcut_row(ui, "Démarrer / Arrêter le partage", "Ctrl + Maj + S");
+            shortcut_row(ui, "Réduire l'application", "Ctrl + H");
+            shortcut_row(ui, "Plein écran de la visionneuse", "F11");
+        });
+
+        ui.add_space(9.0);
+        card(ui, |ui| {
+            card_title(ui, "Mise à jour & Système");
+            ui.add_space(5.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Version installée : ")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+                ui.label(
+                    RichText::new(format!("v{}", update::CURRENT_VERSION))
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                match &self.update_state {
+                    UpdateState::UpToDate { .. } => {
+                        ui.label(RichText::new("(à jour)").size(12.5).color(SUCCESS));
+                    }
+                    UpdateState::Available(release) => {
+                        ui.label(
+                            RichText::new(format!("(version {} disponible)", release.version))
+                                .size(12.5)
+                                .color(WARNING),
+                        );
+                    }
+                    UpdateState::Checking => {
+                        ui.label(RichText::new("(vérification…)").size(12.5).color(MUTED));
+                    }
+                    UpdateState::Failed { .. } => {
+                        ui.label(
+                            RichText::new("(vérification impossible)")
+                                .size(12.5)
+                                .color(DANGER),
+                        );
+                    }
+                    _ => {}
+                }
+            });
+            if let UpdateState::Failed { message } = &self.update_state {
+                ui.add_space(4.0);
+                ui.label(RichText::new(message).size(11.5).color(DANGER));
+            }
+            ui.add_space(5.0);
+            let update_available = matches!(self.update_state, UpdateState::Available(_));
+            let button_label = match &self.update_state {
+                UpdateState::Available(release) => {
+                    format!("Installer la version {}", release.version)
+                }
+                _ => "Rechercher des mises à jour".to_string(),
+            };
+            if painted_button(
+                ui,
+                &button_label,
+                Some(Icon::Download),
+                if update_available { ACCENT } else { CARD_SOFT },
+                if update_available {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(1.0, BORDER)
+                },
+                if update_available {
+                    Color32::WHITE
+                } else {
+                    TEXT
+                },
+                Vec2::new(248.0, 34.0),
+                13.0,
+            )
+            .clicked()
+            {
+                self.show_update_dialog = true;
+                if !matches!(self.update_state, UpdateState::Available(_)) {
+                    self.start_update_check();
+                }
+            }
+            ui.add_space(4.0);
+            let mut info = format!("Système : {}", system_label());
+            if let Some(at) = self.update_checked_at {
+                info.push_str(&format!(" · Vérifié {}", elapsed_label(at.elapsed())));
+            }
+            ui.label(RichText::new(info).size(11.5).color(MUTED));
+        });
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if painted_button(
+                ui,
+                "Réinitialiser par défaut",
+                None,
+                CARD_SOFT,
+                Stroke::new(1.0, BORDER),
+                TEXT,
+                Vec2::new(196.0, 38.0),
+                13.0,
+            )
+            .clicked()
+            {
+                self.reset_settings();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if painted_button(
+                    ui,
+                    "Enregistrer",
+                    Some(Icon::Check),
+                    ACCENT,
+                    Stroke::NONE,
+                    Color32::WHITE,
+                    Vec2::new(134.0, 38.0),
+                    13.5,
+                )
+                .clicked()
+                {
+                    self.save_settings();
+                }
+                if self
+                    .settings_saved_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+                {
+                    ui.label(RichText::new("Enregistré").size(12.5).color(SUCCESS));
+                }
+            });
+        });
+        if let Some(message) = &self.settings_error {
+            ui.add_space(6.0);
+            error_banner(ui, message);
         }
     }
 
@@ -1507,6 +1890,9 @@ impl Drop for AirCastApp {
         if let Some(mut discovery) = self.discovery.take() {
             discovery.stop();
         }
+        if !cfg!(test) {
+            let _ = self.current_settings().save();
+        }
     }
 }
 
@@ -1525,6 +1911,8 @@ impl eframe::App for AirCastApp {
         self.poll_viewer(&ctx);
         self.poll_update(&ctx);
 
+        let fullscreen_view =
+            self.fullscreen && matches!(self.viewer_status, ViewerStatus::Streaming { .. });
         if self.fullscreen && matches!(self.viewer_status, ViewerStatus::Streaming { .. }) {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.disconnect_viewer();
@@ -1537,21 +1925,42 @@ impl eframe::App for AirCastApp {
             self.set_fullscreen(&ctx, true);
         }
 
-        let fullscreen_view =
-            self.fullscreen && matches!(self.viewer_status, ViewerStatus::Streaming { .. });
+        let toggle_shortcut = egui::KeyboardShortcut::new(
+            egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT),
+            egui::Key::S,
+        );
+        if !fullscreen_view && ctx.input_mut(|i| i.consume_shortcut(&toggle_shortcut)) {
+            if self.host.is_some() {
+                self.stop_host();
+            } else {
+                self.tab = Tab::Share;
+                self.start_host();
+            }
+        }
+        let hide_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::H);
+        if ctx.input_mut(|i| i.consume_shortcut(&hide_shortcut)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
         if fullscreen_view {
             self.show_fullscreen(ui);
         } else {
             self.show_header(ui);
+            self.show_sidebar(ui);
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
                         .fill(BG)
-                        .inner_margin(Margin::symmetric(24, 20)),
+                        .inner_margin(Margin::symmetric(20, 14)),
                 )
-                .show(ui, |ui| match self.tab {
-                    Tab::Share => self.show_share(ui),
-                    Tab::Watch => self.show_watch(ui),
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.tab {
+                            Tab::Share => self.show_share(ui),
+                            Tab::Watch => self.show_watch(ui),
+                            Tab::Settings => self.show_settings(ui),
+                        });
                 });
         }
 
@@ -1568,9 +1977,19 @@ impl eframe::App for AirCastApp {
         if self.tab == Tab::Watch && self.discovery.is_some() {
             ctx.request_repaint_after(Duration::from_millis(400));
         }
+        if self.tab == Tab::Settings {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         if let Some((at, _)) = &self.copied_at {
             if at.elapsed() > Duration::from_millis(1600) {
                 self.copied_at = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        if let Some(at) = self.settings_saved_at {
+            if at.elapsed() > Duration::from_secs(2) {
+                self.settings_saved_at = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
@@ -1585,7 +2004,7 @@ fn setup_style(ctx: &egui::Context) {
     visuals.extreme_bg_color = FIELD_BG;
     visuals.faint_bg_color = CARD_SOFT;
     visuals.override_text_color = Some(TEXT);
-    visuals.window_corner_radius = CornerRadius::same(16);
+    visuals.window_corner_radius = CornerRadius::same(14);
     visuals.window_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.noninteractive.bg_fill = CARD;
     visuals.widgets.noninteractive.weak_bg_fill = CARD;
@@ -1597,8 +2016,8 @@ fn setup_style(ctx: &egui::Context) {
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.bg_fill = ACCENT_SOFT;
-    visuals.widgets.hovered.weak_bg_fill = ACCENT_SOFT;
+    visuals.widgets.hovered.bg_fill = SELECTED_BG;
+    visuals.widgets.hovered.weak_bg_fill = SELECTED_BG;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
@@ -1614,10 +2033,10 @@ fn setup_style(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, visuals);
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.item_spacing = Vec2::new(8.0, 5.0);
         style.spacing.button_padding = Vec2::new(12.0, 6.0);
-        style.spacing.interact_size.y = 34.0;
-        style.spacing.scroll.bar_width = 8.0;
+        style.spacing.interact_size.y = 28.0;
+        style.spacing.scroll.bar_width = 6.0;
     });
 }
 
@@ -1629,51 +2048,102 @@ fn max_width_label(max_width: u32) -> &'static str {
         .unwrap_or("1280 px — recommandé")
 }
 
+fn system_label() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || session.eq_ignore_ascii_case("wayland");
+        if wayland {
+            "Linux (Wayland)".to_string()
+        } else {
+            "Linux (X11)".to_string()
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows".to_string()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        std::env::consts::OS.to_string()
+    }
+}
+
+fn elapsed_label(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 5 {
+        "à l'instant".to_string()
+    } else if secs < 60 {
+        format!("il y a {secs} s")
+    } else {
+        format!("il y a {} min", secs / 60)
+    }
+}
+
 fn section_title(ui: &mut egui::Ui, text: &str) {
     ui.label(
         RichText::new(text)
-            .size(11.5)
+            .size(11.0)
             .strong()
             .color(MUTED)
-            .extra_letter_spacing(1.2),
+            .extra_letter_spacing(1.1),
     );
+}
+
+fn page_heading(ui: &mut egui::Ui, kicker: &str, title: &str, subtitle: Option<&str>) {
+    section_title(ui, kicker);
+    ui.add_space(1.0);
+    ui.label(RichText::new(title).size(24.0).strong().color(TEXT));
+    if let Some(subtitle) = subtitle {
+        ui.add_space(1.0);
+        ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
+    }
+    ui.add_space(10.0);
+}
+
+fn card_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(15.0).strong().color(TEXT));
+}
+
+fn field_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.label(RichText::new(text).size(12.0).color(MUTED))
+}
+
+fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    value_label: String,
+) {
+    let label_response = ui
+        .horizontal(|ui| {
+            let response = ui.label(RichText::new(label).size(12.0).color(MUTED));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(value_label).size(12.0).strong().color(TEXT));
+            });
+            response
+        })
+        .inner;
+    ui.spacing_mut().slider_width = (ui.available_width() - 10.0).max(60.0);
+    ui.add(
+        egui::Slider::new(value, range)
+            .show_value(false)
+            .trailing_fill(true),
+    )
+    .labelled_by(label_response.id);
 }
 
 fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
         .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::same(20))
+        .stroke(Stroke::new(1.0, BORDER_SOFT))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(15))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
-        });
-}
-
-fn code_box(ui: &mut egui::Ui, code: u32) {
-    Frame::new()
-        .fill(FIELD_BG)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(52, 74, 128)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("CODE DE SÉCURITÉ")
-                        .size(11.0)
-                        .strong()
-                        .color(MUTED)
-                        .extra_letter_spacing(1.4),
-                );
-                ui.label(
-                    RichText::new(display_code(code))
-                        .font(FontId::monospace(38.0))
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-            });
         });
 }
 
@@ -1705,88 +2175,326 @@ fn error_banner(ui: &mut egui::Ui, message: &str) {
     Frame::new()
         .fill(DANGER_BG)
         .stroke(Stroke::new(1.0, DANGER_BORDER))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 10))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
                 RichText::new(message)
-                    .size(13.0)
+                    .size(12.5)
                     .color(Color32::from_rgb(255, 176, 176)),
             );
         });
 }
 
-fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    let width = ui.available_width();
-    let button = egui::Button::new(RichText::new(label).size(15.5).strong().color(if enabled {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(200, 210, 230)
-    }))
-    .fill(if enabled { ACCENT } else { ACCENT_SOFT })
-    .stroke(Stroke::NONE)
-    .corner_radius(CornerRadius::same(10))
-    .min_size(Vec2::new(width, 44.0));
-    ui.add_enabled(enabled, button).clicked()
+fn shortcut_row(ui: &mut egui::Ui, label: &str, keys: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.5).color(MUTED));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            Frame::new()
+                .fill(FIELD_BG)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(keys)
+                            .font(FontId::monospace(11.0))
+                            .color(TEXT),
+                    );
+                });
+        });
+    });
 }
 
-fn danger_button(ui: &mut egui::Ui, label: &str) -> bool {
-    let width = ui.available_width();
-    let button = egui::Button::new(
-        RichText::new(label)
-            .size(15.0)
-            .strong()
-            .color(Color32::from_rgb(255, 190, 190)),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Icon {
+    Play,
+    Stop,
+    Refresh,
+    Copy,
+    Download,
+    Check,
+    Monitor,
+    MonitorPlay,
+    Gear,
+    Wifi,
+}
+
+fn lighten(color: Color32) -> Color32 {
+    Color32::from_rgb(
+        color.r().saturating_add(22),
+        color.g().saturating_add(22),
+        color.b().saturating_add(22),
     )
-    .fill(DANGER_BG)
-    .stroke(Stroke::new(1.0, DANGER_BORDER))
-    .corner_radius(CornerRadius::same(10))
-    .min_size(Vec2::new(width, 42.0));
-    ui.add(button).clicked()
+}
+
+fn darken(color: Color32) -> Color32 {
+    Color32::from_rgb(
+        color.r().saturating_sub(24),
+        color.g().saturating_sub(24),
+        color.b().saturating_sub(24),
+    )
+}
+
+fn dim(color: Color32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * 0.55) as u8,
+    )
+}
+
+fn painted_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), sense);
+    let hovered = enabled && response.hovered();
+    if enabled && response.clicked() {
+        *checked = !*checked;
+        response.mark_changed();
+    }
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 1.0, rect.center().y - 8.0),
+        Vec2::splat(16.0),
+    );
+    let painter = ui.painter();
+    if *checked {
+        let color = if enabled {
+            if hovered {
+                lighten(ACCENT)
+            } else {
+                ACCENT
+            }
+        } else {
+            dim(ACCENT)
+        };
+        painter.rect_filled(box_rect, CornerRadius::same(4), color);
+        let center = box_rect.center();
+        let stroke = Stroke::new(
+            1.8,
+            if enabled {
+                Color32::WHITE
+            } else {
+                dim(Color32::WHITE)
+            },
+        );
+        painter.add(egui::Shape::line(
+            vec![
+                egui::pos2(center.x - 3.6, center.y + 0.2),
+                egui::pos2(center.x - 1.0, center.y + 2.8),
+                egui::pos2(center.x + 4.0, center.y - 3.0),
+            ],
+            stroke,
+        ));
+    } else {
+        painter.rect_filled(box_rect, CornerRadius::same(4), FIELD_BG);
+        painter.rect_stroke(
+            box_rect,
+            CornerRadius::same(4),
+            Stroke::new(
+                1.0,
+                if !enabled {
+                    dim(BORDER)
+                } else if hovered {
+                    ACCENT
+                } else {
+                    BORDER
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let text_color = if !enabled {
+        dim(TEXT)
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        TEXT
+    };
+    painter.text(
+        egui::pos2(rect.left() + 26.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        text_color,
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *checked, label));
+    response
+}
+
+fn painted_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: Option<Icon>,
+    fill: Color32,
+    stroke: Stroke,
+    text_color: Color32,
+    desired_size: Vec2,
+    font_size: f32,
+) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired_size, sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let fill = if !enabled {
+        if fill.a() == 0 {
+            fill
+        } else {
+            dim(fill)
+        }
+    } else if pressed {
+        darken(fill)
+    } else if hovered {
+        if fill.a() == 0 {
+            CARD_SOFT
+        } else {
+            lighten(fill)
+        }
+    } else {
+        fill
+    };
+    let fg = if enabled { text_color } else { dim(text_color) };
+    let painter = ui.painter();
+    if fill.a() > 0 {
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+    }
+    if stroke != Stroke::NONE {
+        let stroke = if enabled {
+            stroke
+        } else {
+            Stroke::new(stroke.width, dim(stroke.color))
+        };
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(font_size), fg);
+    let icon_w = if icon.is_some() { 15.0 } else { 0.0 };
+    let gap = if icon.is_some() { 7.0 } else { 0.0 };
+    let total = icon_w + gap + galley.size().x;
+    let start_x = rect.center().x - total / 2.0;
+    if let Some(icon) = icon {
+        draw_icon(
+            painter,
+            icon,
+            egui::pos2(start_x + icon_w / 2.0, rect.center().y),
+            14.0,
+            fg,
+        );
+    }
+    let text_pos = egui::pos2(
+        start_x + icon_w + gap,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    painter.galley(text_pos, galley, fg);
+    response
+}
+
+fn painted_icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, tooltip: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    let painter = ui.painter();
+    if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(8), CARD_SOFT);
+    } else {
+        painter.rect_filled(rect, CornerRadius::same(8), FIELD_BG);
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, if response.hovered() { ACCENT } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    draw_icon(painter, icon, rect.center(), 15.0, TEXT);
+    response.on_hover_text(tooltip).clicked()
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    let width = ui.available_width();
+    ui.add_enabled_ui(enabled, |ui| {
+        painted_button(
+            ui,
+            label,
+            None,
+            ACCENT,
+            Stroke::NONE,
+            Color32::WHITE,
+            Vec2::new(width, 42.0),
+            15.0,
+        )
+        .clicked()
+    })
+    .inner
 }
 
 fn danger_button_small(ui: &mut egui::Ui, label: &str) -> bool {
-    let button = egui::Button::new(
-        RichText::new(label)
-            .size(13.0)
-            .strong()
-            .color(Color32::from_rgb(255, 190, 190)),
+    painted_button(
+        ui,
+        label,
+        None,
+        DANGER_BG,
+        Stroke::new(1.0, DANGER_BORDER),
+        Color32::from_rgb(255, 190, 190),
+        Vec2::new(106.0, 32.0),
+        12.5,
     )
-    .fill(DANGER_BG)
-    .stroke(Stroke::new(1.0, DANGER_BORDER))
-    .corner_radius(CornerRadius::same(9))
-    .min_size(Vec2::new(106.0, 34.0));
-    ui.add(button).clicked()
+    .clicked()
 }
 
 fn secondary_button(ui: &mut egui::Ui, label: &str) -> bool {
-    let button = egui::Button::new(RichText::new(label).size(13.0).strong().color(TEXT))
-        .fill(CARD_SOFT)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(9))
-        .min_size(Vec2::new(158.0, 34.0));
-    ui.add(button).clicked()
+    let width = painted_button_width(ui, label);
+    painted_button(
+        ui,
+        label,
+        None,
+        CARD_SOFT,
+        Stroke::new(1.0, BORDER),
+        TEXT,
+        Vec2::new(width, 32.0),
+        12.5,
+    )
+    .clicked()
+}
+
+fn painted_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), TEXT);
+    (galley.size().x + 28.0).max(158.0)
 }
 
 fn small_button(ui: &mut egui::Ui, label: &str) -> bool {
-    let button = egui::Button::new(RichText::new(label).size(12.5).color(TEXT))
+    let button = egui::Button::new(RichText::new(label).size(12.0).color(TEXT))
         .fill(CARD_SOFT)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(8))
-        .min_size(Vec2::new(0.0, 28.0));
+        .min_size(Vec2::new(0.0, 26.0));
     ui.add(button).clicked()
 }
 
 /// Petit logo dessiné à la main : carré arrondi et symbole de diffusion.
 fn draw_logo(painter: &egui::Painter, rect: egui::Rect) {
-    painter.rect_filled(rect, CornerRadius::same(11), ACCENT);
+    painter.rect_filled(rect, CornerRadius::same(9), ACCENT);
     let origin = egui::pos2(
-        rect.left() + rect.width() * 0.28,
+        rect.left() + rect.width() * 0.30,
         rect.bottom() - rect.height() * 0.25,
     );
     painter.circle_filled(origin, rect.width() * 0.065, Color32::WHITE);
-    for (radius, width) in [(0.30, 2.6), (0.50, 2.1), (0.70, 1.6)] {
+    for (radius, width) in [(0.30, 2.4), (0.50, 1.9), (0.70, 1.4)] {
         let mut points = Vec::new();
         for step in 0..=14 {
             let angle = -std::f32::consts::FRAC_PI_2 * (step as f32 / 14.0);
@@ -1799,6 +2507,184 @@ fn draw_logo(painter: &egui::Painter, rect: egui::Rect) {
             points,
             Stroke::new(width, Color32::from_white_alpha(235)),
         ));
+    }
+}
+
+fn draw_icon(painter: &egui::Painter, icon: Icon, center: egui::Pos2, size: f32, color: Color32) {
+    let s = size;
+    let stroke_w = (s * 0.11).clamp(1.3, 2.2);
+    match icon {
+        Icon::Play => {
+            let points = vec![
+                egui::pos2(center.x - s * 0.28, center.y - s * 0.38),
+                egui::pos2(center.x + s * 0.40, center.y),
+                egui::pos2(center.x - s * 0.28, center.y + s * 0.38),
+            ];
+            painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+        }
+        Icon::Stop => {
+            let rect = egui::Rect::from_center_size(center, Vec2::splat(s * 0.58));
+            painter.rect_filled(rect, CornerRadius::same(3), color);
+        }
+        Icon::Copy => {
+            let stroke = Stroke::new(stroke_w, color);
+            let back = egui::Rect::from_min_max(
+                egui::pos2(center.x - s * 0.42, center.y - s * 0.42),
+                egui::pos2(center.x + s * 0.14, center.y + s * 0.20),
+            );
+            let front = egui::Rect::from_min_max(
+                egui::pos2(center.x - s * 0.16, center.y - s * 0.16),
+                egui::pos2(center.x + s * 0.42, center.y + s * 0.42),
+            );
+            painter.rect_stroke(
+                back,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                front,
+                CornerRadius::same(2),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Refresh => {
+            let radius = s * 0.34;
+            let start = -0.5f32;
+            let end = 5.3f32;
+            let mut points = Vec::new();
+            for step in 0..=18 {
+                let angle = start + (end - start) * step as f32 / 18.0;
+                points.push(egui::pos2(
+                    center.x + angle.cos() * radius,
+                    center.y + angle.sin() * radius,
+                ));
+            }
+            let stroke = Stroke::new(stroke_w, color);
+            painter.add(egui::Shape::line(points, stroke));
+            let tip = egui::pos2(center.x + end.cos() * radius, center.y + end.sin() * radius);
+            let tangent = Vec2::new(-end.sin(), end.cos());
+            let normal = Vec2::new(tangent.y, -tangent.x);
+            let back = tip - tangent * s * 0.22;
+            painter.line_segment([tip, back + normal * s * 0.17], stroke);
+            painter.line_segment([tip, back - normal * s * 0.17], stroke);
+        }
+        Icon::Download => {
+            let stroke = Stroke::new(stroke_w, color);
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, center.y - s * 0.36),
+                    egui::pos2(center.x, center.y + s * 0.16),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - s * 0.22, center.y - s * 0.04),
+                    egui::pos2(center.x, center.y + s * 0.20),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x + s * 0.22, center.y - s * 0.04),
+                    egui::pos2(center.x, center.y + s * 0.20),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - s * 0.32, center.y + s * 0.36),
+                    egui::pos2(center.x + s * 0.32, center.y + s * 0.36),
+                ],
+                stroke,
+            );
+        }
+        Icon::Check => {
+            painter.add(egui::Shape::line(
+                vec![
+                    egui::pos2(center.x - s * 0.32, center.y),
+                    egui::pos2(center.x - s * 0.08, center.y + s * 0.24),
+                    egui::pos2(center.x + s * 0.36, center.y - s * 0.26),
+                ],
+                Stroke::new(stroke_w, color),
+            ));
+        }
+        Icon::Monitor | Icon::MonitorPlay => {
+            let stroke = Stroke::new(stroke_w, color);
+            let screen = egui::Rect::from_center_size(
+                egui::pos2(center.x, center.y - s * 0.10),
+                Vec2::new(s * 0.84, s * 0.60),
+            );
+            painter.rect_stroke(
+                screen,
+                CornerRadius::same(3),
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x, screen.bottom()),
+                    egui::pos2(center.x, center.y + s * 0.30),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(center.x - s * 0.22, center.y + s * 0.30),
+                    egui::pos2(center.x + s * 0.22, center.y + s * 0.30),
+                ],
+                stroke,
+            );
+            if matches!(icon, Icon::MonitorPlay) {
+                let play_center = egui::pos2(screen.center().x + s * 0.02, screen.center().y);
+                let r = s * 0.15;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(play_center.x - r * 0.7, play_center.y - r),
+                        egui::pos2(play_center.x + r * 0.9, play_center.y),
+                        egui::pos2(play_center.x - r * 0.7, play_center.y + r),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
+        }
+        Icon::Gear => {
+            let stroke = Stroke::new(stroke_w, color);
+            let outer = s * 0.34;
+            painter.circle_stroke(center, outer, stroke);
+            painter.circle_stroke(center, s * 0.12, stroke);
+            for tooth in 0..8 {
+                let angle = tooth as f32 * std::f32::consts::TAU / 8.0;
+                let inner = egui::pos2(
+                    center.x + angle.cos() * outer,
+                    center.y + angle.sin() * outer,
+                );
+                let outer_point = egui::pos2(
+                    center.x + angle.cos() * (outer + s * 0.15),
+                    center.y + angle.sin() * (outer + s * 0.15),
+                );
+                painter.line_segment([inner, outer_point], stroke);
+            }
+        }
+        Icon::Wifi => {
+            let base = egui::pos2(center.x, center.y + s * 0.34);
+            painter.circle_filled(base, s * 0.085, color);
+            for factor in [0.36, 0.60, 0.84] {
+                let radius = s * factor;
+                let mut points = Vec::new();
+                for step in 0..=14 {
+                    let angle = -std::f32::consts::FRAC_PI_2 + (step as f32 / 14.0 - 0.5) * 1.9;
+                    points.push(egui::pos2(
+                        base.x + angle.cos() * radius,
+                        base.y + angle.sin() * radius,
+                    ));
+                }
+                painter.add(egui::Shape::line(points, Stroke::new(stroke_w, color)));
+            }
+        }
     }
 }
 
@@ -1835,7 +2721,13 @@ mod tests {
             .with_size(egui::vec2(1000.0, 700.0))
             .build_eframe(|cc| AirCastApp::new(cc));
 
-        harness.state_mut().show_cursor = true;
+        {
+            let app = harness.state_mut();
+            app.show_cursor = true;
+            app.fps = 30;
+            app.quality = 70;
+            app.max_width = 1280;
+        }
         harness.run();
         harness
             .render()
@@ -1867,6 +2759,23 @@ mod tests {
             .save(out_dir.join("02-regarder.png"))
             .unwrap();
 
+        {
+            let app = harness.state_mut();
+            app.tab = Tab::Settings;
+            app.autostart_enabled = true;
+            app.check_updates_on_start = true;
+            app.update_state = UpdateState::UpToDate {
+                latest: update::CURRENT_VERSION.to_string(),
+            };
+            app.update_checked_at = Some(Instant::now());
+        }
+        harness.run();
+        harness
+            .render()
+            .unwrap()
+            .save(out_dir.join("03-reglages.png"))
+            .unwrap();
+
         let texture = harness.ctx.load_texture(
             "test-frame",
             fake_screen(320, 180),
@@ -1888,7 +2797,7 @@ mod tests {
         harness
             .render()
             .unwrap()
-            .save(out_dir.join("03-diffusion.png"))
+            .save(out_dir.join("04-diffusion.png"))
             .unwrap();
 
         harness.state_mut().fullscreen = true;
@@ -1896,7 +2805,7 @@ mod tests {
         harness
             .render()
             .unwrap()
-            .save(out_dir.join("04-plein-ecran.png"))
+            .save(out_dir.join("05-plein-ecran.png"))
             .unwrap();
 
         {
@@ -1908,8 +2817,8 @@ mod tests {
             app.texture_size = [0, 0];
             app.show_update_dialog = true;
             app.update_state = UpdateState::Available(ReleaseInfo {
-                version: "1.3.0".to_string(),
-                notes: "• Nouvelles options de partage et de découverte réseau.\n• Fluidité jusqu'à 60 images/s et latence réduite.\n• Installation simplifiée sous Windows et Linux.".to_string(),
+                version: "1.4.0".to_string(),
+                notes: "• Nouvelle interface à trois onglets (Partager, Regarder, Réglages).\n• Démarrage automatique et raccourcis clavier.\n• Mises à jour et réglages persistants.".to_string(),
                 html_url: update::RELEASES_URL.to_string(),
                 assets: Vec::new(),
             });
@@ -1918,7 +2827,7 @@ mod tests {
         harness
             .render()
             .unwrap()
-            .save(out_dir.join("05-mise-a-jour.png"))
+            .save(out_dir.join("06-mise-a-jour.png"))
             .unwrap();
     }
 }

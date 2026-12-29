@@ -5,13 +5,13 @@ AirCast PC est prévu pour **Windows** et **Linux** : un PC diffuse son écran, 
 
 > AirCast PC n'est pas compatible avec le protocole AirPlay d'Apple. C'est un outil indépendant de miroir d'écran pour le réseau local.
 
-| Partager mon écran | Regarder un écran |
-| --- | --- |
-| ![Onglet Partager mon écran](docs/screenshot-partage.png) | ![Onglet Regarder un écran](docs/screenshot-regarder.png) |
+| Partager | Regarder | Réglages |
+| --- | --- | --- |
+| ![Onglet Partager](docs/screenshot-partage.png) | ![Onglet Regarder](docs/screenshot-regarder.png) | ![Onglet Réglages](docs/screenshot-reglages.png) |
 
 ## Fonctionnalités
 
-- Deux onglets : **Partager mon écran** (hôte) et **Regarder un écran** (spectateur).
+- Trois onglets dans une barre latérale : **Partager** (hôte), **Regarder** (spectateur) et **Réglages** (options, raccourcis, mises à jour).
 - Capture d'un écran précis (multi-écrans) **ou d'une seule application (fenêtre)**, sous Windows (DXGI/WGC) et Linux (X11, KDE/GNOME Wayland via PipeWire, le portail du bureau et ext-image-copy-capture).
 - Réglages de diffusion : fluidité de **5 à 60 images/s** (30 images/s par défaut), qualité JPEG de **30 à 90 %**, résolution maximale (960, 1280, 1600, 1920 px ou originale), port TCP.
 - Option **Afficher le curseur de la souris** pour l'inclure dans l'image partagée (écran ou fenêtre).
@@ -22,7 +22,9 @@ AirCast PC est prévu pour **Windows** et **Linux** : un PC diffuse son écran, 
 - Les images identiques ne sont pas réenvoyées : un écran statique ne consomme presque rien.
 - Statistiques en direct : images/s, débit (kb/s), résolution, nombre de spectateurs.
 - Affichage **plein écran** (bouton, double-clic, `F11`, sortie avec `Échap`).
-- **Mises à jour intégrées** : AirCast PC vérifie discrètement au démarrage si une nouvelle version est publiée sur GitHub ; le bouton **Mises à jour** du bandeau permet de la télécharger et de l'installer.
+- **Réglages persistants** : fluidité, qualité, résolution, curseur et port sont conservés d'une session à l'autre ; lancement automatique à l'ouverture de session et vérification des mises à jour au démarrage configurables.
+- **Raccourcis clavier** : `Ctrl+Maj+S` démarre ou arrête le partage, `Ctrl+H` réduit l'application, `F11` bascule le plein écran de la visionneuse.
+- **Mises à jour intégrées** : AirCast PC vérifie discrètement au démarrage si une nouvelle version est publiée sur GitHub (option désactivable dans **Réglages**) ; un bouton **Mise à jour** apparaît dans l'en-tête et la section **Mise à jour & Système** des Réglages permet de la télécharger et de l'installer.
 - Messages d'erreur et interface entièrement en français.
 - Un seul exécutable, sans dépendance à un navigateur ni à Electron.
 
@@ -42,7 +44,7 @@ Après installation sous Linux, l'application apparaît sous le nom **AirCast PC
 
 ## Mises à jour
 
-AirCast PC contacte GitHub au démarrage pour comparer sa version à la dernière version publiée (aucune donnée personnelle n'est envoyée). Le bouton **Mises à jour** du bandeau s'illumine lorsqu'une version plus récente est disponible ; il ouvre un panneau qui présente les nouveautés et propose de télécharger la mise à jour :
+AirCast PC contacte GitHub au démarrage pour comparer sa version à la dernière version publiée (aucune donnée personnelle n'est envoyée). Vous pouvez désactiver cette vérification dans **Réglages → Options de l'application** ou la relancer à tout moment via **Rechercher des mises à jour**. Lorsqu'une version plus récente est disponible, un bouton **Mise à jour X** apparaît dans l'en-tête ; il ouvre un panneau qui présente les nouveautés et propose de télécharger la mise à jour :
 
 - **Windows (installateur)** : l'installateur de la nouvelle version est téléchargé, lancé silencieusement après la fermeture d'AirCast PC, puis l'application redémarre.
 - **Windows (version portable)** : l'exécutable est remplacé par la nouvelle version, puis AirCast PC redémarre.
@@ -55,21 +57,24 @@ La vérification et le téléchargement utilisent `curl` (présent sur Windows 1
 
 ## Utilisation rapide
 
-1. **Sur le PC à partager** : ouvrez AirCast PC, onglet **Partager mon écran**.
-   - Choisissez la source : **Écran complet** ou **Application (fenêtre)** (liste des fenêtres avec bouton **Actualiser**), puis l'écran ou la fenêtre à partager.
+1. **Sur le PC à partager** : ouvrez AirCast PC, onglet **Partager** (barre latérale).
+   - Dans **Écran & Résolution**, choisissez la source : **Écran complet** ou **Application (fenêtre)** (liste des fenêtres avec bouton **Actualiser**), puis l'écran ou la fenêtre à partager.
    - Réglez la fluidité (30 images/s par défaut, jusqu'à 60), la qualité, la résolution maximale et le port (47800 par défaut). Cochez **Afficher le curseur de la souris** si besoin.
-   - Cliquez sur **Démarrer le partage**.
+   - Cliquez sur **Démarrer le partage** dans la carte **Code de sécurité & Adresse**.
    - Relevez le **code de sécurité** à 6 chiffres et l'**adresse** affichée (par exemple `192.168.1.20:47800`).
    - Sous Linux Wayland, le bureau peut demander l'autorisation de partager l'écran ou la fenêtre : acceptez-la.
-2. **Sur l'autre PC** (sur le même réseau local) : ouvrez AirCast PC, onglet **Regarder un écran**.
-   - Le PC hôte apparaît automatiquement dans **PC détectés sur le réseau local** : cliquez dessus pour remplir l'adresse. Vous pouvez aussi saisir l'adresse affichée (le port `:47800` peut être omis s'il s'agit du port par défaut).
+2. **Sur l'autre PC** (sur le même réseau local) : ouvrez AirCast PC, onglet **Regarder**.
+   - Le PC hôte apparaît automatiquement dans **PC détectés sur le réseau local** : cliquez sur **Rejoindre** (ou sur la ligne) pour remplir l'adresse ; si le code est déjà saisi, la connexion démarre immédiatement. Vous pouvez aussi saisir l'adresse affichée dans **Connexion manuelle** (le port `:47800` peut être omis s'il s'agit du port par défaut).
    - Saisissez le code de sécurité et cliquez sur **Se connecter**. L'image apparaît dès que l'écran partagé change.
 3. **Plein écran** : bouton **Plein écran (F11)** ou double-clic sur la vidéo. `F11` ou `Échap` en sortent ; `Échap` met également fin à la connexion.
+4. **Réglages** : l'onglet **Réglages** regroupe les options générales (curseur, lancement automatique à l'ouverture de session, vérification des mises à jour au démarrage), la liste des raccourcis clavier et la section **Mise à jour & Système** (version installée, recherche de mises à jour). Cliquez sur **Enregistrer** pour confirmer ; les réglages sont également conservés à la fermeture de l'application. **Réinitialiser par défaut** restaure les valeurs d'origine (30 images/s, qualité 70 %, résolution 1280 px, port 47800).
 
 ### Remarques utiles
 
 - Si le port demandé est déjà occupé, l'hôte essaie automatiquement les 4 ports suivants et affiche le port réellement utilisé.
 - Les réglages de capture ne sont modifiables que lorsque le partage est arrêté.
+- Les préférences sont enregistrées dans `~/.config/aircast-pc/settings.json` sous Linux et `%APPDATA%\aircast-pc\settings.json` sous Windows. Le lancement automatique crée un fichier `.desktop` dans `~/.config/autostart` sous Linux ou une entrée `AirCastPC` dans le registre Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+- Raccourcis globaux à l'application : `Ctrl+Maj+S` démarre ou arrête le partage, `Ctrl+H` réduit la fenêtre, `F11` passe la visionneuse en plein écran (`Échap` ou `F11` pour en sortir).
 - Le partage s'arrête et libère le port dès que vous cliquez sur **Arrêter le partage** ou fermez l'application.
 - **Curseur** : sous Linux Wayland (KDE Plasma, portail xdg-desktop-portal), le curseur est dessiné par le compositeur lorsque l'option est activée. Sous X11 et Windows, AirCast PC l'incruste lui-même dans l'image. Certains curseurs matériels ou applications en plein écran exclusif peuvent ne pas être capturés.
 - **Fenêtre** : la capture d'une application est dynamique (elle suit la fenêtre et ses redimensionnements). Si la fenêtre est fermée, le partage affiche une erreur et s'arrête. Sous Wayland, certains compositeurs limitent la liste ou la capture des fenêtres ; dans ce cas, partagez l'écran complet.
@@ -148,7 +153,7 @@ Lancer les tests (protocole, encodage JPEG, hôte/spectateur de bout en bout, et
 cargo test
 ```
 
-Un test optionnel de rendu hors écran de l'interface (nécessite un backend Vulkan, par exemple Mesa lavapipe) génère des captures des écrans principaux dans `target/ui-shots` :
+Un test optionnel de rendu hors écran de l'interface (nécessite un backend Vulkan, par exemple Mesa lavapipe) génère des captures des écrans principaux (Partager, Regarder, Réglages, diffusion, plein écran, mise à jour) dans `target/ui-shots` :
 
 ```bash
 cargo test render_ui_screenshots -- --ignored
@@ -174,7 +179,7 @@ L'exécutable obtenu est `target/x86_64-pc-windows-gnu/release/aircast-pc.exe`. 
 Le script `scripts/build-release.sh` construit l'exécutable Linux, puis (si les outils sont présents) les paquets `.deb`, `.rpm`, `.AppImage`, ainsi que l'installateur et le portable Windows :
 
 ```bash
-export VERSION=1.2.0
+export VERSION=1.3.0
 export PKG_CONFIG_PATH=/chemin/vers/pipewire/lib/pkgconfig   # si nécessaire
 export ZIG=/chemin/vers/zig
 export PATH="/chemin/vers/cargo-zigbuild:$PATH"
@@ -194,9 +199,10 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 ├── build.rs                    Ressources Windows (icône, version)
 ├── src/
 │   ├── main.rs                 Point d'entrée, options --help/--version/--probe
-│   ├── app.rs                  Interface graphique egui (thème sombre, 2 onglets)
+│   ├── app.rs                  Interface graphique egui (barre latérale, 3 onglets, réglages)
 │   ├── protocol.rs             Protocole binaire AirCast v1/v2 (hello, trames JPEG, accusés)
 │   ├── net.rs                  Adresses IPv4 locales et nom du PC
+│   ├── settings.rs             Préférences persistantes et lancement automatique
 │   ├── discovery.rs            Découverte UDP 47801 des hôtes sur le réseau local
 │   ├── cursor.rs               Incrustation du curseur (X11 XFixes, Windows Win32)
 │   ├── capture.rs              Capture écran/fenêtre, redimensionnement SIMD, JPEG, anti-doublon xxh3

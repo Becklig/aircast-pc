@@ -4,7 +4,7 @@ AirCast PC - Partage d'écran PC à PC sur le réseau local
 UTILISATION RAPIDE
 ------------------
 1. Sur le PC qui partage l'écran :
-   - ouvrez AirCast PC et choisissez « Partager mon écran » ;
+   - ouvrez AirCast PC et choisissez « Partager » dans la barre latérale ;
    - choisissez « Écran complet » ou « Application (fenêtre) » et la cible à partager ;
    - réglez la fluidité (jusqu'à 60 images/s), la qualité et la résolution, et cochez
      « Afficher le curseur de la souris » si vous voulez inclure le pointeur ;
@@ -13,19 +13,25 @@ UTILISATION RAPIDE
    - Si Windows demande l'autorisation d'accéder au réseau, autorisez les réseaux privés.
 
 2. Sur l'autre PC (même réseau local) :
-   - ouvrez AirCast PC et choisissez « Regarder un écran » ;
+   - ouvrez AirCast PC et choisissez « Regarder » dans la barre latérale ;
    - le PC hôte apparaît automatiquement dans « PC détectés sur le réseau local » :
-     cliquez dessus, ou saisissez son adresse manuellement ;
+     cliquez sur « Rejoindre » (ou sur la ligne), ou saisissez son adresse manuellement ;
    - entrez le code de sécurité puis cliquez sur « Se connecter ».
 
 3. Le bouton « Plein écran (F11) » (ou un double-clic sur la vidéo) passe en plein écran.
    Échap ou F11 permet d'en sortir.
 
+4. L'onglet « Réglages » permet de configurer le lancement automatique, la vérification
+   des mises à jour et d'afficher les raccourcis clavier (Ctrl+Maj+S : démarrer/arrêter le
+   partage, Ctrl+H : réduire l'application, F11 : plein écran).
+
 MISES À JOUR
 ------------
-Le bouton « Mises à jour » du bandeau vérifie si une nouvelle version est publiée sur GitHub.
-S'il y en a une, il suffit de cliquer sur « Télécharger et installer » : AirCast PC se ferme,
-installe la nouvelle version puis redémarre automatiquement.
+Dans « Réglages » → « Mise à jour & Système », cliquez sur « Rechercher des mises à jour ».
+AirCast PC vérifie aussi automatiquement au démarrage si une nouvelle version est publiée sur
+GitHub ; un bouton « Mise à jour » apparaît alors dans l'en-tête. Il suffit de cliquer sur
+« Télécharger et installer » : AirCast PC se ferme, installe la nouvelle version puis redémarre
+automatiquement.
 
 CONSEILS
 --------
