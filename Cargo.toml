@@ -1,6 +1,6 @@
 [package]
 name = "aircast-pc"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Diffusion d'écran PC à PC sur le réseau local (Windows et Linux)"
@@ -25,6 +25,7 @@ fast_image_resize = "6.2"
 serde_json = "1.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["xfixes"] }
 eframe = { version = "0.38", default-features = false, features = [
     "glow",
     "default_fonts",
@@ -39,6 +40,16 @@ eframe = { version = "0.38", default-features = false, features = [
     "default_fonts",
     "clipboard",
 ] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[patch.crates-io]
+xcap = { path = "vendor/xcap" }
 
 [dev-dependencies]
 # Rendu hors écran de l'interface pour les tests de régression visuelle.

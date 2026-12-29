@@ -2,16 +2,17 @@
 //! envoie la dernière image encodée.
 
 use crate::capture::{self, CaptureConfig, CaptureStatus};
+use crate::discovery;
 use crate::protocol::{
-    self, codes_equal, write_frame, write_server_hello, FrameHeader, PORT_RANGE, STATUS_BAD_CODE,
-    STATUS_OK,
+    self, codes_equal, write_frame, write_server_hello, FrameHeader, PORT_RANGE,
+    PROTOCOL_VERSION_ACK, STATUS_BAD_CODE, STATUS_OK,
 };
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct HostConfig {
@@ -77,6 +78,7 @@ pub struct HostHandle {
     capture_status: Arc<Mutex<CaptureStatus>>,
     capture_thread: Option<JoinHandle<()>>,
     listener_thread: Option<JoinHandle<()>>,
+    discovery_thread: Option<JoinHandle<()>>,
 }
 
 impl HostHandle {
@@ -116,6 +118,9 @@ impl HostHandle {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.hub.changed.notify_all();
+        if let Some(handle) = self.discovery_thread.take() {
+            let _ = handle.join();
+        }
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
         }
@@ -201,6 +206,17 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
         None
     };
 
+    // Répond aux recherches automatiques des spectateurs du réseau local.
+    let discovery_thread = if with_capture {
+        discovery::spawn_responder(
+            bound_port,
+            config.device_name.clone(),
+            stop.clone(),
+        )
+    } else {
+        None
+    };
+
     let hub_for_listener = hub.clone();
     let stop_for_listener = stop.clone();
     let code = config.code;
@@ -235,6 +251,7 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
         capture_status,
         capture_thread,
         listener_thread: Some(listener_thread),
+        discovery_thread,
     })
 }
 
@@ -264,7 +281,7 @@ fn serve_client(
     let mut reader = BufReader::new(reader_stream);
     let mut writer = BufWriter::new(stream);
 
-    let (_version, client_code) = protocol::read_client_hello(&mut reader)?;
+    let (version, client_code) = protocol::read_client_hello(&mut reader)?;
     if !codes_equal(client_code, code) {
         // Petit délai pour ralentir les tentatives de devinette du code.
         thread::sleep(Duration::from_millis(350));
@@ -274,37 +291,59 @@ fn serve_client(
     write_server_hello(&mut writer, STATUS_OK, device_name)?;
 
     let _viewer = ViewerGuard::new(hub);
-    let mut last_seq: u64 = 0;
+    if version >= PROTOCOL_VERSION_ACK {
+        // Version 2 : lecture des accusés de réception avec un délai court
+        // pour pouvoir s'arrêter proprement.
+        reader.get_ref().set_read_timeout(Some(Duration::from_millis(200)))?;
+        serve_client_acked(&mut reader, &mut writer, hub, stop)
+    } else {
+        serve_client_continuous(&mut writer, hub, stop)
+    }
+}
+
+/// Attend la trame la plus récente dont la séquence dépasse `last_seq`.
+/// Renvoie `None` quand le partage s'arrête.
+fn wait_latest(hub: &Hub, stop: &AtomicBool, last_seq: u64) -> Option<Arc<StreamFrame>> {
+    let mut guard = hub.shared.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if stop.load(Ordering::Relaxed) {
-            return Ok(());
+            return None;
         }
-        let frame = {
-            let mut guard = hub.shared.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if let Some(frame) = guard.latest.as_ref() {
-                    if frame.seq > last_seq {
-                        break Some(frame.clone());
-                    }
-                }
-                let (next, _timeout) = hub
-                    .changed
-                    .wait_timeout(guard, Duration::from_millis(150))
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next;
+        if let Some(frame) = guard.latest.as_ref() {
+            if frame.seq > last_seq {
+                return Some(frame.clone());
             }
-        };
-        let Some(frame) = frame else { continue };
-        last_seq = frame.seq;
+        }
+        let (next, _timeout) = hub
+            .changed
+            .wait_timeout(guard, Duration::from_millis(150))
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+    }
+}
 
-        // Une trame ne doit jamais dépasser la limite du protocole.
-        if frame.jpeg.len() > protocol::MAX_FRAME_BYTES
-            || frame.width > protocol::MAX_DIMENSION
-            || frame.height > protocol::MAX_DIMENSION
-        {
+fn frame_is_valid(frame: &StreamFrame) -> bool {
+    frame.jpeg.len() <= protocol::MAX_FRAME_BYTES
+        && frame.jpeg.len() > 0
+        && frame.width > 0
+        && frame.height > 0
+        && frame.width <= protocol::MAX_DIMENSION
+        && frame.height <= protocol::MAX_DIMENSION
+}
+
+/// Ancien comportement (protocole v1) : envoi continu de chaque trame.
+fn serve_client_continuous(
+    writer: &mut BufWriter<TcpStream>,
+    hub: &Hub,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    let mut last_seq: u64 = 0;
+    loop {
+        let Some(frame) = wait_latest(hub, stop, last_seq) else {
+            return Ok(());
+        };
+        last_seq = frame.seq;
+        if !frame_is_valid(&frame) {
             continue;
         }
         let header = FrameHeader {
@@ -313,10 +352,81 @@ fn serve_client(
             seq: frame.seq,
             payload_len: frame.jpeg.len() as u32,
         };
-        write_frame(&mut writer, header, &frame.jpeg)?;
+        write_frame(writer, header, &frame.jpeg)?;
         hub.frames_sent.fetch_add(1, Ordering::Relaxed);
         hub.bytes_sent
             .fetch_add(frame.jpeg.len() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Protocole v2 : une seule trame en vol à la fois. Le spectateur acquitte
+/// après décodage ; le partageur envoie alors la dernière image disponible et
+/// saute les intermédiaires, ce qui borne la latence même si le réseau ou le
+/// décodage ralentit.
+fn serve_client_acked(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut BufWriter<TcpStream>,
+    hub: &Hub,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+    let mut last_seq: u64 = 0;
+    loop {
+        let Some(frame) = wait_latest(hub, stop, last_seq) else {
+            return Ok(());
+        };
+        last_seq = frame.seq;
+        if !frame_is_valid(&frame) {
+            continue;
+        }
+        let header = FrameHeader {
+            width: frame.width,
+            height: frame.height,
+            seq: frame.seq,
+            payload_len: frame.jpeg.len() as u32,
+        };
+        write_frame(writer, header, &frame.jpeg)?;
+        hub.frames_sent.fetch_add(1, Ordering::Relaxed);
+        hub.bytes_sent
+            .fetch_add(frame.jpeg.len() as u64, Ordering::Relaxed);
+
+        // Attend l'accusé de réception de cette trame (ou d'une plus récente).
+        // Le tampon est conservé entre deux délais dépassés pour ne jamais
+        // perdre un accusé arrivé en plusieurs morceaux.
+        let deadline = Instant::now() + ACK_TIMEOUT;
+        let mut acked = false;
+        let mut ack_buf = [0u8; protocol::ACK_LEN];
+        let mut ack_filled = 0;
+        while !acked {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            match reader.read(&mut ack_buf[ack_filled..]) {
+                Ok(0) => return Ok(()),
+                Ok(read) => {
+                    ack_filled += read;
+                    if ack_filled == ack_buf.len() {
+                        let seq = u64::from_be_bytes(ack_buf);
+                        ack_filled = 0;
+                        if seq >= frame.seq {
+                            acked = true;
+                        }
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if Instant::now() >= deadline {
+                        // Spectateur figé : on libère la connexion.
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
@@ -324,7 +434,8 @@ fn serve_client(
 mod tests {
     use super::*;
     use crate::protocol::{
-        read_frame_header, read_frame_payload, read_server_hello, write_client_hello,
+        read_frame_header, read_frame_payload, read_server_hello, write_ack,
+        write_client_hello, write_client_hello_version, PROTOCOL_VERSION_ACK,
     };
 
     fn test_config(code: u32) -> HostConfig {
@@ -334,9 +445,11 @@ mod tests {
             device_name: "PC de test".into(),
             capture: CaptureConfig {
                 monitor_id: None,
+                window_id: None,
                 fps: 5,
                 quality: 50,
                 max_width: 640,
+                show_cursor: false,
             },
         }
     }
@@ -422,6 +535,62 @@ mod tests {
         }
         assert_eq!(host.frames_sent(), 2);
         assert_eq!(host.bytes_sent(), expected_bytes);
+        host.stop();
+    }
+
+    #[test]
+    fn host_v2_waits_for_ack_and_skips_to_latest_frame() {
+        let mut host = start_host_inner(test_config(246_810), false).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_version(&mut writer, PROTOCOL_VERSION_ACK, 246_810).unwrap();
+        let mut reader = BufReader::new(stream);
+        let (status, _name) = read_server_hello(&mut reader).unwrap();
+        assert_eq!(status, STATUS_OK);
+        wait_for_viewers(&host, 1);
+
+        let payload = |seq: u64| vec![0xFF, 0xD8, seq as u8, 0xFF, 0xD9];
+        host.hub.publish(Arc::new(StreamFrame {
+            width: 320,
+            height: 180,
+            seq: 1,
+            jpeg: Arc::new(payload(1)),
+        }));
+        let header = read_frame_header(&mut reader).unwrap();
+        assert_eq!(header.seq, 1);
+        let received = read_frame_payload(&mut reader, header.payload_len as usize).unwrap();
+        assert_eq!(received, payload(1));
+
+        // Sans accusé de réception, la trame suivante n'est pas envoyée ;
+        // plusieurs images publiées entre-temps sont sautées.
+        host.hub.publish(Arc::new(StreamFrame {
+            width: 320,
+            height: 180,
+            seq: 2,
+            jpeg: Arc::new(payload(2)),
+        }));
+        host.hub.publish(Arc::new(StreamFrame {
+            width: 320,
+            height: 180,
+            seq: 3,
+            jpeg: Arc::new(payload(3)),
+        }));
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(host.frames_sent(), 1);
+
+        write_ack(&mut writer, 1).unwrap();
+        let header = read_frame_header(&mut reader).unwrap();
+        assert_eq!(header.seq, 3);
+        let received = read_frame_payload(&mut reader, header.payload_len as usize).unwrap();
+        assert_eq!(received, payload(3));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && host.frames_sent() != 2 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.frames_sent(), 2);
         host.stop();
     }
 

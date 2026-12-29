@@ -1,6 +1,9 @@
 //! Interface graphique (egui / eframe) d'AirCast PC.
 
-use crate::capture::{self, CaptureConfig, CaptureState, CaptureStatus, MonitorInfo};
+use crate::capture::{
+    self, CaptureConfig, CaptureState, CaptureStatus, MonitorInfo, WindowInfo,
+};
+use crate::discovery::{self, DiscoveredHost, DiscoveryHandle};
 use crate::host::{start_host, HostConfig, HostHandle};
 use crate::net;
 use crate::protocol::{self, display_code, format_code, parse_code, random_code};
@@ -90,14 +93,22 @@ pub struct AirCastApp {
     monitors: Vec<MonitorInfo>,
     monitor_error: Option<String>,
     selected_monitor: Option<u32>,
+    windows: Vec<WindowInfo>,
+    window_error: Option<String>,
+    selected_window: Option<u32>,
+    /// `true` : partager une application (fenêtre) au lieu de l'écran.
+    share_window: bool,
     fps: u32,
     quality: u8,
     max_width: u32,
+    show_cursor: bool,
     port: u16,
     code: u32,
     host: Option<HostHandle>,
     host_error: Option<String>,
-    // Configuration du spectateur
+    // Configuration du spectateur et découverte locale
+    discovery: Option<DiscoveryHandle>,
+    discovered_hosts: Vec<DiscoveredHost>,
     address: String,
     viewer_code: String,
     viewer: Option<ViewerHandle>,
@@ -132,13 +143,24 @@ impl AirCastApp {
             monitors: Vec::new(),
             monitor_error: None,
             selected_monitor: None,
-            fps: 15,
+            windows: Vec::new(),
+            window_error: None,
+            selected_window: None,
+            share_window: false,
+            fps: 30,
             quality: 70,
             max_width: 1280,
+            show_cursor: false,
             port: protocol::DEFAULT_PORT,
             code: random_code(),
             host: None,
             host_error: None,
+            discovery: if cfg!(test) {
+                None
+            } else {
+                Some(discovery::start_discovery())
+            },
+            discovered_hosts: Vec::new(),
             address: String::new(),
             viewer_code: String::new(),
             viewer: None,
@@ -160,6 +182,7 @@ impl AirCastApp {
             ctx_handle: ctx,
         };
         app.refresh_monitors();
+        app.refresh_windows();
         // Vérification silencieuse au démarrage : le bouton du bandeau
         // signale une éventuelle nouvelle version sans interrompre l'utilisateur.
         if !cfg!(test) {
@@ -195,17 +218,58 @@ impl AirCastApp {
         }
     }
 
+    fn refresh_windows(&mut self) {
+        match capture::list_windows() {
+            Ok(list) => {
+                self.windows = list;
+                self.window_error = None;
+                if self
+                    .windows
+                    .iter()
+                    .any(|w| Some(w.id) == self.selected_window)
+                {
+                    return;
+                }
+                self.selected_window = self.windows.first().map(|w| w.id);
+            }
+            Err(error) => {
+                self.windows.clear();
+                self.selected_window = None;
+                self.window_error = Some(error);
+            }
+        }
+    }
+
     fn start_host(&mut self) {
         self.host_error = None;
+        let window_id = if self.share_window {
+            match self.selected_window {
+                Some(id) => Some(id),
+                None => {
+                    self.host_error = Some(
+                        "Choisissez une fenêtre à partager dans la liste.".to_string(),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let config = HostConfig {
             port: self.port,
             code: self.code,
             device_name: net::device_name(),
             capture: CaptureConfig {
-                monitor_id: self.selected_monitor,
+                monitor_id: if window_id.is_some() {
+                    None
+                } else {
+                    self.selected_monitor
+                },
+                window_id,
                 fps: self.fps,
                 quality: self.quality,
                 max_width: self.max_width,
+                show_cursor: self.show_cursor,
             },
         };
         match start_host(config) {
@@ -767,53 +831,128 @@ impl AirCastApp {
         card(ui, |ui| {
             section_title(ui, "MON ÉCRAN");
             ui.add_space(2.0);
-            let monitor_label_id = ui
+            ui.add_enabled_ui(!sharing, |ui| {
+                ui.horizontal(|ui| {
+                    let label = ui.add_sized([138.0, 24.0], egui::Label::new("Source"));
+                    let source_label = if self.share_window {
+                        "Application (fenêtre)"
+                    } else {
+                        "Écran complet"
+                    };
+                    let combo = egui::ComboBox::from_id_salt("share-source")
+                        .selected_text(source_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.share_window,
+                                false,
+                                "Écran complet",
+                            );
+                            ui.selectable_value(
+                                &mut self.share_window,
+                                true,
+                                "Application (fenêtre)",
+                            );
+                        });
+                    combo.response.labelled_by(label.id);
+                });
+            });
+
+            let target_label = if self.share_window {
+                "Fenêtre à partager"
+            } else {
+                "Écran à partager"
+            };
+            let target_label_id = ui
                 .horizontal(|ui| {
-                    let monitor_label =
-                        ui.label(RichText::new("Écran à partager").size(13.5).color(MUTED));
+                    let label = ui.label(RichText::new(target_label).size(13.5).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if small_button(ui, "Actualiser") && !sharing {
-                            self.refresh_monitors();
+                            if self.share_window {
+                                self.refresh_windows();
+                            } else {
+                                self.refresh_monitors();
+                            }
                         }
                     });
-                    monitor_label.id
+                    label.id
                 })
                 .inner;
 
-            let selected_label = self
-                .monitors
-                .iter()
-                .find(|m| Some(m.id) == self.selected_monitor)
-                .map(|m| {
-                    if m.primary {
-                        format!("{} (principal)", m.label())
-                    } else {
-                        m.label()
-                    }
-                })
-                .unwrap_or_else(|| "Aucun écran détecté".to_string());
-
             ui.add_enabled_ui(!sharing, |ui| {
-                let combo = egui::ComboBox::from_id_salt("monitor-select")
-                    .width(ui.available_width())
-                    .selected_text(selected_label)
-                    .show_ui(ui, |ui| {
-                        for monitor in &self.monitors {
-                            let label = if monitor.primary {
-                                format!("{} (principal)", monitor.label())
+                if self.share_window {
+                    let selected_label = self
+                        .windows
+                        .iter()
+                        .find(|w| Some(w.id) == self.selected_window)
+                        .map(|w| w.label())
+                        .unwrap_or_else(|| {
+                            if self.windows.is_empty() {
+                                "Aucune fenêtre détectée".to_string()
                             } else {
-                                monitor.label()
-                            };
-                            ui.selectable_value(
-                                &mut self.selected_monitor,
-                                Some(monitor.id),
-                                label,
-                            );
-                        }
-                    });
-                combo.response.labelled_by(monitor_label_id);
+                                "Choisissez une fenêtre".to_string()
+                            }
+                        });
+                    let combo = egui::ComboBox::from_id_salt("window-select")
+                        .width(ui.available_width())
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for window in &self.windows {
+                                ui.selectable_value(
+                                    &mut self.selected_window,
+                                    Some(window.id),
+                                    window.label(),
+                                );
+                            }
+                        });
+                    combo.response.labelled_by(target_label_id);
+                } else {
+                    let selected_label = self
+                        .monitors
+                        .iter()
+                        .find(|m| Some(m.id) == self.selected_monitor)
+                        .map(|m| {
+                            if m.primary {
+                                format!("{} (principal)", m.label())
+                            } else {
+                                m.label()
+                            }
+                        })
+                        .unwrap_or_else(|| "Aucun écran détecté".to_string());
+                    let combo = egui::ComboBox::from_id_salt("monitor-select")
+                        .width(ui.available_width())
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for monitor in &self.monitors {
+                                let label = if monitor.primary {
+                                    format!("{} (principal)", monitor.label())
+                                } else {
+                                    monitor.label()
+                                };
+                                ui.selectable_value(
+                                    &mut self.selected_monitor,
+                                    Some(monitor.id),
+                                    label,
+                                );
+                            }
+                        });
+                    combo.response.labelled_by(target_label_id);
+                }
             });
-            if let Some(error) = &self.monitor_error {
+            if self.share_window {
+                if let Some(error) = &self.window_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).size(12.5).color(DANGER));
+                } else if self.windows.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Aucune fenêtre partageable détectée. Sous Linux Wayland, la capture de fenêtres dépend du compositeur (KDE Plasma la prend en charge).",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                }
+            } else if let Some(error) = &self.monitor_error {
                 ui.add_space(4.0);
                 ui.label(RichText::new(error).size(12.5).color(DANGER));
             }
@@ -829,7 +968,7 @@ impl AirCastApp {
                     let label = ui.add_sized([138.0, 24.0], egui::Label::new("Fluidité"));
                     ui.spacing_mut().slider_width = (ui.available_width() - 92.0).max(90.0);
                     ui.add(
-                        egui::Slider::new(&mut self.fps, 5..=30)
+                        egui::Slider::new(&mut self.fps, 5..=60)
                             .text("i/s")
                             .trailing_fill(true),
                     )
@@ -856,6 +995,10 @@ impl AirCastApp {
                         });
                     combo.response.labelled_by(label.id);
                 });
+                ui.checkbox(
+                    &mut self.show_cursor,
+                    RichText::new("Afficher le curseur de la souris").size(13.5),
+                );
                 ui.horizontal(|ui| {
                     let label = ui.add_sized([138.0, 24.0], egui::Label::new("Port TCP"));
                     ui.add(
@@ -870,7 +1013,7 @@ impl AirCastApp {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Les réglages sont modifiables lorsque le partage est arrêté. Sous Linux Wayland, le système peut demander l'autorisation de partager l'écran au démarrage.",
+                    "Les réglages sont modifiables lorsque le partage est arrêté. Sous Linux Wayland, le système peut demander l'autorisation de partager l'écran ou la fenêtre au démarrage.",
                 )
                 .size(12.0)
                 .color(MUTED),
@@ -1069,7 +1212,7 @@ impl AirCastApp {
                     ui.label(RichText::new("Rejoindre un partage").size(23.0).strong());
                     ui.label(
                         RichText::new(
-                            "Saisissez l'adresse et le code de sécurité affichés sur le PC qui partage son écran.",
+                            "Choisissez un PC détecté sur le réseau local, ou saisissez son adresse, puis entrez le code de sécurité affiché sur ce PC.",
                         )
                         .size(13.5)
                         .color(MUTED),
@@ -1080,6 +1223,59 @@ impl AirCastApp {
                         error_banner(ui, message);
                         ui.add_space(12.0);
                     }
+
+                    ui.label(
+                        RichText::new("PC détectés sur le réseau local")
+                            .size(13.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    if self.discovered_hosts.is_empty() {
+                        Frame::new()
+                            .fill(FIELD_BG)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(
+                                            "Recherche automatique des PC qui partagent leur écran…",
+                                        )
+                                        .size(12.5)
+                                        .color(MUTED),
+                                    );
+                                });
+                            });
+                    } else {
+                        for host in &self.discovered_hosts {
+                            let address = host.address();
+                            let selected = self.address.trim() == address;
+                            let button = egui::Button::new(
+                                RichText::new(format!("{}  —  {}", host.name, address))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(if selected {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT
+                                    }),
+                            )
+                            .fill(if selected { ACCENT_SOFT } else { FIELD_BG })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if selected { ACCENT } else { BORDER },
+                            ))
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(Vec2::new(ui.available_width(), 36.0));
+                            if ui.add(button).clicked() {
+                                self.address = address;
+                            }
+                        }
+                    }
+                    ui.add_space(12.0);
 
                     let address_label =
                         ui.label(RichText::new("Adresse du partageur").size(13.0).color(MUTED));
@@ -1306,9 +1502,26 @@ impl AirCastApp {
     }
 }
 
+impl Drop for AirCastApp {
+    fn drop(&mut self) {
+        if let Some(mut discovery) = self.discovery.take() {
+            discovery.stop();
+        }
+    }
+}
+
 impl eframe::App for AirCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(discovery) = &self.discovery {
+            let hosts = discovery.snapshot();
+            if hosts != self.discovered_hosts {
+                if self.address.trim().is_empty() && !hosts.is_empty() {
+                    self.address = hosts[0].address();
+                }
+                self.discovered_hosts = hosts;
+            }
+        }
         self.poll_viewer(&ctx);
         self.poll_update(&ctx);
 
@@ -1351,6 +1564,9 @@ impl eframe::App for AirCastApp {
         }
         if self.update_rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        if self.tab == Tab::Watch && self.discovery.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(400));
         }
         if let Some((at, _)) = &self.copied_at {
             if at.elapsed() > Duration::from_millis(1600) {
@@ -1619,6 +1835,7 @@ mod tests {
             .with_size(egui::vec2(1000.0, 700.0))
             .build_eframe(|cc| AirCastApp::new(cc));
 
+        harness.state_mut().show_cursor = true;
         harness.run();
         harness
             .render()
@@ -1626,7 +1843,23 @@ mod tests {
             .save(out_dir.join("01-partage.png"))
             .unwrap();
 
-        harness.state_mut().tab = Tab::Watch;
+        {
+            let app = harness.state_mut();
+            app.tab = Tab::Watch;
+            app.discovered_hosts = vec![
+                DiscoveredHost {
+                    name: "PC Salon".to_string(),
+                    ip: "192.168.1.20".parse().unwrap(),
+                    port: 47800,
+                },
+                DiscoveredHost {
+                    name: "Portable-Bureau".to_string(),
+                    ip: "192.168.1.31".parse().unwrap(),
+                    port: 47800,
+                },
+            ];
+            app.address = "192.168.1.20:47800".to_string();
+        }
         harness.run();
         harness
             .render()
@@ -1645,8 +1878,8 @@ mod tests {
             app.viewer_status = ViewerStatus::Streaming {
                 server_name: "PC Salon".to_string(),
             };
-            app.rx_fps = 15.0;
-            app.rx_kbps = 2450.0;
+            app.rx_fps = 30.0;
+            app.rx_kbps = 4800.0;
             app.rx_last_res = Some((1280, 720));
             app.texture = Some(texture);
             app.texture_size = [320, 180];
@@ -1675,8 +1908,8 @@ mod tests {
             app.texture_size = [0, 0];
             app.show_update_dialog = true;
             app.update_state = UpdateState::Available(ReleaseInfo {
-                version: "1.1.1".to_string(),
-                notes: "• Fluidité améliorée et correction des coupures après quelques secondes.\n• Bouton de mise à jour intégré.\n• Installation simplifiée sous Windows et Linux.".to_string(),
+                version: "1.3.0".to_string(),
+                notes: "• Nouvelles options de partage et de découverte réseau.\n• Fluidité jusqu'à 60 images/s et latence réduite.\n• Installation simplifiée sous Windows et Linux.".to_string(),
                 html_url: update::RELEASES_URL.to_string(),
                 assets: Vec::new(),
             });

@@ -2,6 +2,8 @@
 
 mod app;
 mod capture;
+mod cursor;
+mod discovery;
 mod host;
 mod net;
 mod protocol;
@@ -26,8 +28,9 @@ fn print_help() {
     println!("                             l'enregistre en PNG (défaut : probe.png)");
     println!("\nRÉSEAU :");
     println!(
-        "  Protocole TCP, port par défaut {}.",
-        protocol::DEFAULT_PORT
+        "  Protocole TCP, port par défaut {} ; découverte UDP sur le port {}.",
+        protocol::DEFAULT_PORT,
+        discovery::DISCOVERY_PORT
     );
     println!("\nDépôt : {REPOSITORY}");
     println!("Licence : MIT");

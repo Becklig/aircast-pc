@@ -12,8 +12,11 @@ AirCast PC est prévu pour **Windows** et **Linux** : un PC diffuse son écran, 
 ## Fonctionnalités
 
 - Deux onglets : **Partager mon écran** (hôte) et **Regarder un écran** (spectateur).
-- Capture d'un écran précis (multi-écrans), sous Windows (DXGI) et Linux (X11, KDE/GNOME Wayland via PipeWire et le portail du bureau).
-- Réglages de diffusion : fluidité de **5 à 30 images/s**, qualité JPEG de **30 à 90 %**, résolution maximale (960, 1280, 1600, 1920 px ou originale), port TCP.
+- Capture d'un écran précis (multi-écrans) **ou d'une seule application (fenêtre)**, sous Windows (DXGI/WGC) et Linux (X11, KDE/GNOME Wayland via PipeWire, le portail du bureau et ext-image-copy-capture).
+- Réglages de diffusion : fluidité de **5 à 60 images/s** (30 images/s par défaut), qualité JPEG de **30 à 90 %**, résolution maximale (960, 1280, 1600, 1920 px ou originale), port TCP.
+- Option **Afficher le curseur de la souris** pour l'inclure dans l'image partagée (écran ou fenêtre).
+- **Faible latence** : protocole v2 avec accusé de réception par image ; l'hôte n'envoie la trame suivante qu'une fois la précédente décodée par le spectateur et saute les images intermédiaires. Rétrocompatible avec les clients et hôtes 1.1.0 (repli automatique sur le protocole v1).
+- **Découverte automatique** : le spectateur détecte les PC qui partagent leur écran sur le réseau local (UDP 47801), sans saisir d'adresse IP ; la saisie manuelle reste disponible.
 - Code de sécurité à **6 chiffres**, régénérable, et adresse locale copiable en un clic.
 - Plusieurs spectateurs simultanés, chacun recevant toujours la dernière image disponible.
 - Les images identiques ne sont pas réenvoyées : un écran statique ne consomme presque rien.
@@ -53,13 +56,14 @@ La vérification et le téléchargement utilisent `curl` (présent sur Windows 1
 ## Utilisation rapide
 
 1. **Sur le PC à partager** : ouvrez AirCast PC, onglet **Partager mon écran**.
-   - Choisissez l'écran à partager, la fluidité, la qualité, la résolution maximale et le port (47800 par défaut).
+   - Choisissez la source : **Écran complet** ou **Application (fenêtre)** (liste des fenêtres avec bouton **Actualiser**), puis l'écran ou la fenêtre à partager.
+   - Réglez la fluidité (30 images/s par défaut, jusqu'à 60), la qualité, la résolution maximale et le port (47800 par défaut). Cochez **Afficher le curseur de la souris** si besoin.
    - Cliquez sur **Démarrer le partage**.
    - Relevez le **code de sécurité** à 6 chiffres et l'**adresse** affichée (par exemple `192.168.1.20:47800`).
-   - Sous Linux Wayland, le bureau peut demander l'autorisation de partager l'écran : acceptez-la.
+   - Sous Linux Wayland, le bureau peut demander l'autorisation de partager l'écran ou la fenêtre : acceptez-la.
 2. **Sur l'autre PC** (sur le même réseau local) : ouvrez AirCast PC, onglet **Regarder un écran**.
-   - Saisissez l'adresse affichée (le port `:47800` peut être omis s'il s'agit du port par défaut) et le code de sécurité.
-   - Cliquez sur **Se connecter**. L'image apparaît dès que l'écran partagé change.
+   - Le PC hôte apparaît automatiquement dans **PC détectés sur le réseau local** : cliquez dessus pour remplir l'adresse. Vous pouvez aussi saisir l'adresse affichée (le port `:47800` peut être omis s'il s'agit du port par défaut).
+   - Saisissez le code de sécurité et cliquez sur **Se connecter**. L'image apparaît dès que l'écran partagé change.
 3. **Plein écran** : bouton **Plein écran (F11)** ou double-clic sur la vidéo. `F11` ou `Échap` en sortent ; `Échap` met également fin à la connexion.
 
 ### Remarques utiles
@@ -67,16 +71,21 @@ La vérification et le téléchargement utilisent `curl` (présent sur Windows 1
 - Si le port demandé est déjà occupé, l'hôte essaie automatiquement les 4 ports suivants et affiche le port réellement utilisé.
 - Les réglages de capture ne sont modifiables que lorsque le partage est arrêté.
 - Le partage s'arrête et libère le port dès que vous cliquez sur **Arrêter le partage** ou fermez l'application.
+- **Curseur** : sous Linux Wayland (KDE Plasma, portail xdg-desktop-portal), le curseur est dessiné par le compositeur lorsque l'option est activée. Sous X11 et Windows, AirCast PC l'incruste lui-même dans l'image. Certains curseurs matériels ou applications en plein écran exclusif peuvent ne pas être capturés.
+- **Fenêtre** : la capture d'une application est dynamique (elle suit la fenêtre et ses redimensionnements). Si la fenêtre est fermée, le partage affiche une erreur et s'arrête. Sous Wayland, certains compositeurs limitent la liste ou la capture des fenêtres ; dans ce cas, partagez l'écran complet.
+- La fluidité réelle dépend du débit réseau, de la puissance du PC et de la source : 30 images/s est un bon compromis, 60 images/s demande un réseau local rapide et une résolution raisonnable.
 
 ## Pare-feu
 
-- **Windows** : au premier lancement, autorisez `aircast-pc.exe` sur les **réseaux privés** (le port TCP 47800 en entrée suffit pour l'hôte). Le pare-feu peut aussi demander une autorisation sur le PC spectateur pour le trafic sortant.
-- **Linux** : si un pare-feu local est actif (firewalld, ufw…), ouvrez le port TCP utilisé, par exemple :
+- **Windows** : au premier lancement, autorisez `aircast-pc.exe` sur les **réseaux privés** (le port TCP 47800 en entrée et le port UDP 47801 pour la découverte automatique). Le pare-feu peut aussi demander une autorisation sur le PC spectateur pour le trafic sortant.
+- **Linux** : si un pare-feu local est actif (firewalld, ufw…), ouvrez le port TCP utilisé et le port UDP de découverte, par exemple :
   ```bash
-  sudo firewall-cmd --add-port=47800/tcp
+  sudo firewall-cmd --add-port=47800/tcp --add-port=47801/udp
   # ou
   sudo ufw allow 47800/tcp
+  sudo ufw allow 47801/udp
   ```
+  Sans le port UDP 47801, la découverte automatique ne fonctionne pas mais la saisie manuelle de l'adresse reste possible.
 - Les deux PC doivent être sur le même réseau local (Wi-Fi ou Ethernet). Certains réseaux d'entreprise ou Wi-Fi « invités » isolent les clients entre eux : le partage ne fonctionnera pas dans ce cas.
 
 ## Sécurité
@@ -94,7 +103,11 @@ La vérification et le téléchargement utilisent `curl` (présent sur Windows 1
 | Capture impossible sous Linux Wayland | Installez `xdg-desktop-portal` et le portail de votre bureau (`xdg-desktop-portal-kde`, `xdg-desktop-portal-gnome`, `xdg-desktop-portal-wlr`…), reconnectez-vous, puis relancez le partage. En cas de doute, testez avec `aircast-pc --probe`. |
 | Capture noire | Sous Wayland, vérifiez que l'autorisation de partage a bien été accordée dans la fenêtre du portail. Sous Windows, un jeu ou une application en plein écran exclusif peut gêner la capture ; essayez le mode fenêtré. |
 | Le spectateur ne voit rien | L'hôte n'envoie une image que lorsque l'écran change : bougez la souris sur le PC partagé. |
-| Le flux s'interrompt après quelques secondes sans mouvement | Ce bogue de la version 1.0.0 est corrigé dans la version 1.1.0 : installez la mise à jour. |
+| Le flux s'interrompt après quelques secondes sans mouvement | Ce bogue de la version 1.0.0 est corrigé dans les versions 1.1.0 et ultérieures : installez la mise à jour. |
+| Le PC hôte n'apparaît pas dans la liste | Vérifiez que le partage est démarré, que les deux PC sont sur le même réseau et que le pare-feu autorise l'UDP 47801. Saisissez l'adresse manuellement si nécessaire. |
+| Curseur absent de l'image | Activez **Afficher le curseur de la souris** avant de démarrer le partage. Sous X11/Windows, le curseur est incrusté au moment de la capture ; sous Wayland, il dépend du compositeur. |
+| Fenêtre introuvable ou capture de fenêtre refusée | Sous Linux Wayland, la capture de fenêtres dépend du compositeur. Partagez l'écran complet si la fenêtre n'est pas proposée ou si la capture échoue. |
+| Latence élevée ou images saccadées | Le protocole v2 limite la latence en n'envoyant la trame suivante qu'après décodage. Réduisez la résolution maximale, la qualité ou la fluidité, et vérifiez le débit Wi-Fi. |
 | La mise à jour ne se lance pas | Vérifiez la connexion Internet et que `curl` (ou PowerShell sous Windows) est disponible, puis réessayez ; vous pouvez aussi télécharger le paquet manuellement depuis la page des releases. |
 | Écran HDR | Les captures HDR ne sont pas prises en charge ; désactivez le HDR sur l'écran partagé si l'image reste noire. |
 
@@ -135,7 +148,7 @@ Lancer les tests (protocole, encodage JPEG, hôte/spectateur de bout en bout, et
 cargo test
 ```
 
-Un test optionnel de rendu hors écran de l'interface (nécessite un backend Vulkan, par exemple Mesa lavapipe) génère des captures des cinq écrans principaux dans `target/ui-shots` :
+Un test optionnel de rendu hors écran de l'interface (nécessite un backend Vulkan, par exemple Mesa lavapipe) génère des captures des écrans principaux dans `target/ui-shots` :
 
 ```bash
 cargo test render_ui_screenshots -- --ignored
@@ -161,7 +174,7 @@ L'exécutable obtenu est `target/x86_64-pc-windows-gnu/release/aircast-pc.exe`. 
 Le script `scripts/build-release.sh` construit l'exécutable Linux, puis (si les outils sont présents) les paquets `.deb`, `.rpm`, `.AppImage`, ainsi que l'installateur et le portable Windows :
 
 ```bash
-export VERSION=1.1.0
+export VERSION=1.2.0
 export PKG_CONFIG_PATH=/chemin/vers/pipewire/lib/pkgconfig   # si nécessaire
 export ZIG=/chemin/vers/zig
 export PATH="/chemin/vers/cargo-zigbuild:$PATH"
@@ -182,12 +195,15 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 ├── src/
 │   ├── main.rs                 Point d'entrée, options --help/--version/--probe
 │   ├── app.rs                  Interface graphique egui (thème sombre, 2 onglets)
-│   ├── protocol.rs             Protocole binaire AirCast (hello, trames JPEG)
+│   ├── protocol.rs             Protocole binaire AirCast v1/v2 (hello, trames JPEG, accusés)
 │   ├── net.rs                  Adresses IPv4 locales et nom du PC
-│   ├── capture.rs              Capture xcap, redimensionnement SIMD, JPEG, anti-doublon xxh3
-│   ├── host.rs                 Serveur TCP, authentification, envoi aux spectateurs
-│   ├── viewer.rs               Client TCP, connexion, réception et décodage JPEG
+│   ├── discovery.rs            Découverte UDP 47801 des hôtes sur le réseau local
+│   ├── cursor.rs               Incrustation du curseur (X11 XFixes, Windows Win32)
+│   ├── capture.rs              Capture écran/fenêtre, redimensionnement SIMD, JPEG, anti-doublon xxh3
+│   ├── host.rs                 Serveur TCP, authentification, envoi aux spectateurs (v1/v2)
+│   ├── viewer.rs               Client TCP, connexion, réception, décodage JPEG, repli v1
 │   └── update.rs               Vérification GitHub, téléchargement et installation des mises à jour
+├── vendor/xcap/                xcap 0.11 patché (curseur KDE/portail et capture de fenêtres)
 ├── assets/                     Icônes (PNG 32→512, ICO)
 ├── docs/                       Captures d'écran de l'interface pour le README
 ├── packaging/
@@ -202,17 +218,26 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 
 ### Fonctionnement interne
 
-- Un **fil de capture** unique capture l'écran via `xcap::Monitor::video_recorder` (cadence plafonnée et tampons réutilisés sous Windows/macOS), limite la cadence, ignore les images identiques (empreinte xxHash3), réduit l'image si besoin avec `fast_image_resize` (SIMD) et l'encode en JPEG avec `jpeg-encoder` (SIMD). La dernière trame encodée est publiée dans un `Hub` partagé (mutex + variable de condition).
-- Un **fil d'écoute** accepte les connexions TCP. Chaque spectateur authentifié reçoit un fil dédié qui attend la trame suivante et l'écrit sur la socket ; un spectateur lent ne bloque donc ni la capture ni les autres spectateurs.
-- Côté **spectateur**, un fil dédié gère la connexion, l'authentification, la réception et le **décodage JPEG** en pixels RGB ; il ne conserve que la dernière image décodée (les images intermédiaires sont remplacées si l'interface est en retard) et réveille egui. L'interface convertit directement les pixels RGB en texture GPU et les affiche, sans accumulation de retard.
+- Un **fil de capture** unique capture l'écran via `xcap::Monitor::video_recorder_with_options` (curseur demandé au compositeur sous Wayland, cadence plafonnée et tampons réutilisés sous Windows/macOS) ou une fenêtre via `xcap::Window::capture_image` à la cadence demandée. Il ignore les images identiques (empreinte xxHash3), réduit l'image si besoin avec `fast_image_resize` (SIMD) et l'encode en JPEG avec `jpeg-encoder` (SIMD). Sous X11/Windows, le curseur est incrusté avant l'encodage si l'option est activée. La dernière trame encodée est publiée dans un `Hub` partagé (mutex + variable de condition).
+- Un **fil d'écoute** accepte les connexions TCP. Chaque spectateur authentifié reçoit un fil dédié : en protocole v2, l'hôte envoie une trame puis attend l'accusé de réception du spectateur avant d'envoyer la trame la plus récente disponible (les images intermédiaires sont sautées) ; en protocole v1 (anciens spectateurs), les trames sont envoyées au fil de l'eau. Un spectateur lent ne bloque ni la capture ni les autres spectateurs.
+- Un **répondeur de découverte** écoute les requêtes UDP sur le port 47801 et répond avec le nom du PC et son port TCP.
+- Côté **spectateur**, un fil dédié gère la connexion (négociation v2 avec repli automatique en v1 face à un hôte 1.1.0), l'authentification, la réception, le **décodage JPEG** en pixels RGB et l'envoi des accusés de réception ; il ne conserve que la dernière image décodée (les images intermédiaires sont remplacées si l'interface est en retard) et réveille egui. Un second fil écoute les annonces UDP des hôtes. L'interface convertit directement les pixels RGB en texture GPU et les affiche, sans accumulation de retard.
 - **Protocole AirCast** (TCP, entiers en big-endian, port par défaut 47800) :
   ```text
   Client → Hôte :  "AIRC" | version:u16 | code:u32                      (10 octets)
   Hôte → Client :  statut:u8 (0=ok, 1=code incorrect) | longueur_nom:u16 | nom:utf8
   Hôte → Client :  type:u8 (=1) | largeur:u32 | hauteur:u32
                    | séquence:u64 | longueur:u32 | jpeg[...]            (en-tête de 21 octets)
+  // Version 2 uniquement, après chaque trame :
+  Client → Hôte :  type:u8 (=2) | séquence:u64                          (9 octets)
   ```
-  La version du protocole est `1`.
+  La version `1` (sans accusé de réception) reste acceptée par l'hôte et utilisée automatiquement par le spectateur face à un hôte 1.1.0. La version `2` ajoute le contrôle de flux par accusé de réception.
+- **Découverte AirCast** (UDP, port 47801) :
+  ```text
+  Spectateur → diffusion locale :  "AIRC-DISCOVER-1"
+  Hôte → Spectateur :              "AIRC-HOST-1\n{"name":"PC Salon","port":47800}"
+  ```
+  L'adresse IP de l'hôte est celle de l'expéditeur UDP ; les hôtes sont oubliés après 5 secondes sans réponse.
 
 ## Licence
 

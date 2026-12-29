@@ -2,7 +2,8 @@
 //! décode les trames JPEG.
 
 use crate::protocol::{
-    read_frame_header, read_frame_payload, read_server_hello, write_client_hello, DEFAULT_PORT,
+    read_frame_header, read_frame_payload, read_server_hello, write_ack,
+    write_client_hello_version, DEFAULT_PORT, PROTOCOL_VERSION, PROTOCOL_VERSION_ACK,
     STATUS_BAD_CODE, STATUS_OK,
 };
 use std::io::{BufReader, BufWriter, ErrorKind};
@@ -151,6 +152,17 @@ where
     }
 }
 
+fn can_fallback_to_v1(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::InvalidData
+    )
+}
+
 fn run_viewer<W>(
     address: SocketAddr,
     code: u32,
@@ -163,40 +175,59 @@ fn run_viewer<W>(
 where
     W: Fn(),
 {
-    let stream = connect_first(&[address])?;
-    if stop.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let _ = stream.set_nodelay(true);
+    // Un spectateur récent demande d'abord le protocole v2 (accusés de
+    // réception, pas d'accumulation de retard). Un hôte 1.1.0 refuse la
+    // version 2 en fermant la connexion : on réessaie alors en version 1.
+    let mut version = PROTOCOL_VERSION_ACK;
+    let (mut reader, mut writer, server_name) = loop {
+        let stream = connect_first(&[address])?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let _ = stream.set_nodelay(true);
 
-    let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
-    let writer_stream = stream.try_clone().map_err(|e| e.to_string())?;
-    // Sous Windows, chaque descripteur obtenu par `try_clone` peut garder son
-    // propre délai : on règle donc explicitement les délais sur les deux
-    // descripteurs utilisés pendant la poignée de main.
-    for handle in [&reader_stream, &writer_stream] {
-        handle
-            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
-            .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
-        handle
-            .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
-            .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
-    }
-    *stream_slot.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(stream.try_clone().map_err(|e| e.to_string())?);
+        let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
+        let writer_stream = stream.try_clone().map_err(|e| e.to_string())?;
+        // Sous Windows, chaque descripteur obtenu par `try_clone` peut garder
+        // son propre délai : on règle donc explicitement les délais sur les
+        // deux descripteurs utilisés pendant la poignée de main.
+        for handle in [&reader_stream, &writer_stream] {
+            handle
+                .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+                .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
+            handle
+                .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+                .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
+        }
+        *stream_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(stream.try_clone().map_err(|e| e.to_string())?);
 
-    let mut reader = BufReader::new(reader_stream);
-    let mut writer = BufWriter::new(writer_stream);
+        let mut reader = BufReader::new(reader_stream);
+        let mut writer = BufWriter::new(writer_stream);
 
-    write_client_hello(&mut writer, code)
-        .map_err(|e| format!("Impossible d'envoyer la demande de connexion : {e}"))?;
-    let (status, server_name) = read_server_hello(&mut reader)
-        .map_err(|e| format!("Réponse du partageur invalide : {e}"))?;
-    match status {
-        STATUS_OK => {}
-        STATUS_BAD_CODE => return Err("Code de sécurité incorrect.".to_string()),
-        _ => return Err("Le partageur a refusé la connexion.".to_string()),
-    }
+        write_client_hello_version(&mut writer, version, code)
+            .map_err(|e| format!("Impossible d'envoyer la demande de connexion : {e}"))?;
+        match read_server_hello(&mut reader) {
+            Ok((STATUS_OK, server_name)) => break (reader, writer, server_name),
+            Ok((STATUS_BAD_CODE, _)) => {
+                return Err("Code de sécurité incorrect.".to_string());
+            }
+            Ok((_status, _)) => {
+                return Err("Le partageur a refusé la connexion.".to_string());
+            }
+            Err(error) => {
+                if version == PROTOCOL_VERSION_ACK
+                    && !stop.load(Ordering::Relaxed)
+                    && can_fallback_to_v1(&error)
+                {
+                    *stream_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    version = PROTOCOL_VERSION;
+                    continue;
+                }
+                return Err(format!("Réponse du partageur invalide : {error}"));
+            }
+        }
+    };
 
     // Plus aucun délai de lecture pendant la diffusion : un écran statique
     // peut rester silencieux longtemps sans que le flux soit considéré comme
@@ -205,6 +236,10 @@ where
     reader
         .get_ref()
         .set_read_timeout(None)
+        .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
+    writer
+        .get_ref()
+        .set_write_timeout(None)
         .map_err(|e| format!("Configuration du réseau impossible : {e}"))?;
 
     let _ = events.send(ViewerEvent::Connected { server_name });
@@ -238,6 +273,16 @@ where
             jpeg_len,
             rgb,
         });
+        if version >= PROTOCOL_VERSION_ACK {
+            // Accusé envoyé après le décodage : l'hôte ne prépare la trame
+            // suivante qu'une fois celle-ci réellement prête à l'affichage.
+            if let Err(error) = write_ack(&mut writer, header.seq) {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                return Err(format!("Flux vidéo interrompu : {error}"));
+            }
+        }
         wake();
     }
 }
@@ -415,6 +460,61 @@ mod tests {
                 ViewerEvent::Connected { .. } => {}
                 ViewerEvent::Error(message) => panic!("le flux aurait dû rester actif : {message}"),
             }
+        }
+        viewer.stop();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn viewer_falls_back_to_protocol_v1_with_old_host() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jpeg = sample_jpeg(20, 12);
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut hello = [0u8; 10];
+            use std::io::Read;
+            first.read_exact(&mut hello).unwrap();
+            assert_eq!(u16::from_be_bytes([hello[4], hello[5]]), PROTOCOL_VERSION_ACK);
+            // Ancien hôte : il refuse la version 2 en fermant la connexion.
+            drop(first);
+
+            let (second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(second.try_clone().unwrap());
+            let (version, code) = read_client_hello(&mut reader).unwrap();
+            assert_eq!(version, PROTOCOL_VERSION);
+            assert_eq!(code, 135_790);
+            let mut writer = BufWriter::new(second.try_clone().unwrap());
+            write_server_hello(&mut writer, STATUS_OK, "Ancien hôte").unwrap();
+            write_frame(
+                &mut writer,
+                FrameHeader {
+                    width: 20,
+                    height: 12,
+                    seq: 1,
+                    payload_len: jpeg.len() as u32,
+                },
+                &jpeg,
+            )
+            .unwrap();
+            writer.flush().unwrap();
+            thread::sleep(Duration::from_millis(150));
+        });
+
+        let mut viewer = connect_viewer(addr, 135_790, || {});
+        let frame = wait_for_frame(&viewer, Duration::from_secs(5))
+            .expect("le spectateur aurait dû basculer en version 1");
+        assert_eq!((frame.width, frame.height), (20, 12));
+        let event = viewer.events.recv_timeout(Duration::from_secs(2)).unwrap();
+        match event {
+            ViewerEvent::Connected { server_name } => assert_eq!(server_name, "Ancien hôte"),
+            other => panic!("événement inattendu : {other:?}"),
         }
         viewer.stop();
         server.join().unwrap();

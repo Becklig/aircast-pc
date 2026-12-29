@@ -8,12 +8,27 @@
 //! Serveur -> Client :  type:u8 (=1) | largeur:u32 | hauteur:u32
 //!                      | sequence:u64 | longueur:u32 | jpeg[...]
 //! ```
+//!
+//! Deux versions du protocole coexistent :
+//! - version 1 : diffusion continue, sans accusé de réception (AirCast PC 1.1) ;
+//! - version 2 : le spectateur renvoie `sequence:u64` après avoir décodé chaque
+//!   trame ; le partageur n'envoie la suivante qu'après cet accusé de réception
+//!   et saute les images intermédiaires. Le réseau ne peut donc plus accumuler
+//!   de retard quand le débit ou le décodage ralentit.
+//!
+//! Le serveur accepte les deux versions ; un spectateur récent tente la version
+//! 2 puis se rabat sur la version 1 s'il parle à un partageur plus ancien.
 
 use std::io::{self, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAGIC: [u8; 4] = *b"AIRC";
 pub const PROTOCOL_VERSION: u16 = 1;
+/// Version avec acquittement de chaque trame (pas d'accumulation de retard).
+pub const PROTOCOL_VERSION_ACK: u16 = 2;
+pub const MAX_SUPPORTED_VERSION: u16 = PROTOCOL_VERSION_ACK;
+/// Taille d'un accusé de réception : `sequence:u64` en big-endian.
+pub const ACK_LEN: usize = 8;
 pub const DEFAULT_PORT: u16 = 47800;
 /// Nombre de ports successifs essayés si le port demandé est occupé.
 pub const PORT_RANGE: u16 = 5;
@@ -39,16 +54,27 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+#[allow(dead_code)]
 pub fn write_client_hello(writer: &mut impl Write, code: u32) -> io::Result<()> {
+    write_client_hello_version(writer, PROTOCOL_VERSION, code)
+}
+
+/// Envoie le paquet d'accueil avec la version de protocole demandée.
+pub fn write_client_hello_version(
+    writer: &mut impl Write,
+    version: u16,
+    code: u32,
+) -> io::Result<()> {
     let mut buf = [0u8; 10];
     buf[..4].copy_from_slice(&MAGIC);
-    buf[4..6].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    buf[4..6].copy_from_slice(&version.to_be_bytes());
     buf[6..10].copy_from_slice(&(code % 1_000_000).to_be_bytes());
     writer.write_all(&buf)?;
     writer.flush()
 }
 
 /// Lit le paquet d'accueil du client et renvoie `(version, code)`.
+/// Les versions 1 (anciens spectateurs) et 2 sont acceptées.
 pub fn read_client_hello(reader: &mut impl Read) -> io::Result<(u16, u32)> {
     let mut buf = [0u8; 10];
     reader.read_exact(&mut buf)?;
@@ -56,11 +82,24 @@ pub fn read_client_hello(reader: &mut impl Read) -> io::Result<(u16, u32)> {
         return Err(invalid_data("paquet d'accueil invalide"));
     }
     let version = u16::from_be_bytes([buf[4], buf[5]]);
-    if version != PROTOCOL_VERSION {
+    if !(PROTOCOL_VERSION..=MAX_SUPPORTED_VERSION).contains(&version) {
         return Err(invalid_data("version du protocole non prise en charge"));
     }
     let code = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]);
     Ok((version, code))
+}
+
+/// Accusé de réception d'une trame (version 2) : numéro de séquence décodé.
+pub fn write_ack(writer: &mut impl Write, seq: u64) -> io::Result<()> {
+    writer.write_all(&seq.to_be_bytes())?;
+    writer.flush()
+}
+
+#[allow(dead_code)]
+pub fn read_ack(reader: &mut impl Read) -> io::Result<u64> {
+    let mut buf = [0u8; ACK_LEN];
+    reader.read_exact(&mut buf)?;
+    Ok(u64::from_be_bytes(buf))
 }
 
 pub fn write_server_hello(
@@ -243,6 +282,32 @@ mod tests {
         let (version, code) = read_client_hello(&mut cursor).unwrap();
         assert_eq!(version, PROTOCOL_VERSION);
         assert_eq!(code, 654_321);
+    }
+
+    #[test]
+    fn version_2_hello_is_accepted_and_unknown_versions_rejected() {
+        let mut buf = Vec::new();
+        write_client_hello_version(&mut buf, PROTOCOL_VERSION_ACK, 42).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let (version, code) = read_client_hello(&mut cursor).unwrap();
+        assert_eq!(version, PROTOCOL_VERSION_ACK);
+        assert_eq!(code, 42);
+
+        let mut buf = Vec::new();
+        write_client_hello_version(&mut buf, 99, 42).unwrap();
+        let mut cursor = Cursor::new(buf);
+        assert!(read_client_hello(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn ack_roundtrip_and_truncated_ack() {
+        let mut buf = Vec::new();
+        write_ack(&mut buf, 0x0102_0304_0506_0708).unwrap();
+        assert_eq!(buf.len(), ACK_LEN);
+        let mut cursor = Cursor::new(buf);
+        assert_eq!(read_ack(&mut cursor).unwrap(), 0x0102_0304_0506_0708);
+        let mut cursor = Cursor::new(vec![0u8; 3]);
+        assert!(read_ack(&mut cursor).is_err());
     }
 
     #[test]

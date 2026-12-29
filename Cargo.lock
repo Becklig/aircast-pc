@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "aircast-pc"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "eframe",
  "egui_kittest",
@@ -157,6 +157,8 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "serde_json",
+ "windows 0.101.0",
+ "x11rb",
  "xcap",
  "xxhash-rust",
 ]
@@ -4546,8 +4548,6 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 [[package]]
 name = "xcap"
 version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8facf798212c56a0e03277f71e84f468fb4a219fd0984daa0ada73f8e424730d"
 dependencies = [
  "ashpd",
  "async-io",

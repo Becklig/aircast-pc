@@ -1,5 +1,6 @@
-//! Capture d'écran (via xcap) et encodage JPEG des trames.
+//! Capture d'écran ou de fenêtre (via xcap) et encodage JPEG des trames.
 
+use crate::cursor::CursorOverlay;
 use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType as ResizeFilter, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use jpeg_encoder::{ColorType, Encoder as JpegEncoder};
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use xcap::Monitor;
+use xcap::{Monitor, Window};
 
 /// Infos d'un écran, copiables et affichables dans l'interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,14 +20,55 @@ pub struct MonitorInfo {
     pub primary: bool,
 }
 
+/// Infos d'une fenêtre partageable (application).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub id: u32,
+    pub title: String,
+    pub app_name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl WindowInfo {
+    pub fn label(&self) -> String {
+        let title = self.title.trim();
+        let app = self.app_name.trim();
+        let text = if !title.is_empty() && !app.is_empty() && !title.eq_ignore_ascii_case(app) {
+            format!("{title} — {app}")
+        } else if !title.is_empty() {
+            title.to_string()
+        } else if !app.is_empty() {
+            app.to_string()
+        } else {
+            format!("Fenêtre {}", self.id)
+        };
+        truncate_chars(&text, 64)
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut result: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        result.push('…');
+        result
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CaptureConfig {
     /// Identifiant xcap de l'écran à partager (`None` = écran principal).
     pub monitor_id: Option<u32>,
+    /// Si renseigné, partage cette fenêtre au lieu de l'écran.
+    pub window_id: Option<u32>,
     pub fps: u32,
     pub quality: u8,
     /// Largeur maximale d'envoi (0 = résolution d'origine).
     pub max_width: u32,
+    /// Incruster le curseur de la souris dans les images.
+    pub show_cursor: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +125,38 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
     }
     if !infos.iter().any(|m| m.primary) {
         infos[0].primary = true;
+    }
+    Ok(infos)
+}
+
+/// Liste les fenêtres partageables (applications ouvertes).
+pub fn list_windows() -> Result<Vec<WindowInfo>, String> {
+    let windows = Window::all()
+        .map_err(|e| format!("Impossible de lister les fenêtres : {e}"))?;
+    let own_pid = std::process::id();
+    let mut infos = Vec::new();
+    for window in &windows {
+        let width = window.width().unwrap_or(0);
+        let height = window.height().unwrap_or(0);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        if window.pid().ok() == Some(own_pid) {
+            continue;
+        }
+        let title = window.title().unwrap_or_default();
+        let app_name = window.app_name().unwrap_or_default();
+        if title.trim().is_empty() && app_name.trim().is_empty() {
+            continue;
+        }
+        let Ok(id) = window.id() else { continue };
+        infos.push(WindowInfo {
+            id,
+            title,
+            app_name,
+            width,
+            height,
+        });
     }
     Ok(infos)
 }
@@ -216,7 +290,162 @@ where
         .expect("impossible de démarrer le thread de capture")
 }
 
+/// Facteur de tolérance sur l'intervalle minimal entre deux images.
+///
+/// Les horloges de capture (PipeWire, DXGI) livrent leurs images avec une
+/// légère gigue autour de la cadence réelle. Sans tolérance, une image arrivée
+/// 1 ms trop tôt était jetée, ce qui divisait la cadence par deux. On accepte
+/// donc une image dès qu'elle est à 75 % de l'intervalle cible.
+const FPS_GATE_TOLERANCE: f64 = 0.75;
+
+struct FramePipeline<'a, F>
+where
+    F: Fn(u64, u32, u32, Vec<u8>),
+{
+    config: &'a CaptureConfig,
+    status: &'a Mutex<CaptureStatus>,
+    on_frame: &'a F,
+    overlay: Option<CursorOverlay>,
+    last_hash: Option<u64>,
+    seq: u64,
+    window_start: Instant,
+    window_frames: u64,
+    window_bytes: u64,
+    total_frames: u64,
+    running_size: Option<(u32, u32)>,
+    first_announced: bool,
+}
+
+impl<'a, F> FramePipeline<'a, F>
+where
+    F: Fn(u64, u32, u32, Vec<u8>),
+{
+    fn new(
+        config: &'a CaptureConfig,
+        status: &'a Mutex<CaptureStatus>,
+        on_frame: &'a F,
+    ) -> Self {
+        let overlay = if config.show_cursor {
+            Some(CursorOverlay::new())
+        } else {
+            None
+        };
+        Self {
+            config,
+            status,
+            on_frame,
+            overlay,
+            last_hash: None,
+            seq: 0,
+            window_start: Instant::now(),
+            window_frames: 0,
+            window_bytes: 0,
+            total_frames: 0,
+            running_size: None,
+            first_announced: false,
+        }
+    }
+
+    fn process(
+        &mut self,
+        raw: &mut [u8],
+        width: u32,
+        height: u32,
+        origin: (i32, i32),
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            self.update_stats();
+            return Ok(());
+        }
+        let expected = width as usize * height as usize * 4;
+        if raw.len() != expected {
+            self.update_stats();
+            return Ok(());
+        }
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.composite(raw, width, height, origin);
+        }
+        // Écran statique : on ne renvoie pas d'image identique.
+        let hash = xxhash_rust::xxh3::xxh3_64(raw);
+        if self.last_hash == Some(hash) {
+            self.update_stats();
+            return Ok(());
+        }
+        let (jpeg, out_width, out_height) = encode_rgba_jpeg(
+            raw,
+            width,
+            height,
+            self.config.max_width,
+            self.config.quality,
+        )?;
+        self.last_hash = Some(hash);
+        self.seq += 1;
+        self.total_frames += 1;
+        self.running_size = Some((out_width, out_height));
+
+        let len = jpeg.len() as u64;
+        self.window_frames += 1;
+        self.window_bytes += len;
+        (self.on_frame)(self.seq, out_width, out_height, jpeg);
+        self.update_stats();
+        Ok(())
+    }
+
+    /// Met à jour les statistiques (images/s, débit) au moins une fois par
+    /// seconde, même si aucune nouvelle image n'a été produite.
+    fn update_stats(&mut self) {
+        let elapsed = self.window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let secs = elapsed.as_secs_f32();
+            let fps_now = self.window_frames as f32 / secs;
+            let kbps = self.window_bytes as f32 * 8.0 / 1000.0 / secs;
+            if let Some((width, height)) = self.running_size {
+                set_status(
+                    self.status,
+                    CaptureState::Running { width, height },
+                    fps_now,
+                    kbps,
+                    self.total_frames,
+                );
+            }
+            self.window_start = Instant::now();
+            self.window_frames = 0;
+            self.window_bytes = 0;
+            self.first_announced = true;
+        } else if self.total_frames > 0 && !self.first_announced {
+            if let Some((width, height)) = self.running_size {
+                set_status(
+                    self.status,
+                    CaptureState::Running { width, height },
+                    0.0,
+                    0.0,
+                    self.total_frames,
+                );
+                self.first_announced = true;
+            }
+        }
+    }
+}
+
 fn capture_loop<F>(
+    config: &CaptureConfig,
+    stop: &AtomicBool,
+    status: &Mutex<CaptureStatus>,
+    on_frame: &F,
+) -> Result<(), String>
+where
+    F: Fn(u64, u32, u32, Vec<u8>),
+{
+    let fps = config.fps.clamp(1, 60);
+    if let Some(window_id) = config.window_id {
+        window_capture_loop(window_id, fps, config, stop, status, on_frame)
+    } else {
+        screen_capture_loop(fps, config, stop, status, on_frame)
+    }
+}
+
+fn screen_capture_loop<F>(
+    fps: u32,
     config: &CaptureConfig,
     stop: &AtomicBool,
     status: &Mutex<CaptureStatus>,
@@ -238,26 +467,27 @@ where
         })
         .or_else(|| monitors.first().cloned())
         .ok_or_else(|| "Aucun écran détecté.".to_string())?;
+    let origin = (monitor.x().unwrap_or(0), monitor.y().unwrap_or(0));
 
-    let fps = config.fps.clamp(1, 30);
     // Sous Windows et macOS, on plafonne la capture à la cadence demandée et
     // on réutilise les tampons de trames pour éviter d'en allouer un nouveau
-    // (plusieurs Mo) à chaque image.
+    // (plusieurs Mo) à chaque image. Sous Linux, la cadence est plafonnée par
+    // la temporisation ci-dessous et le curseur est demandé au compositeur.
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let pool = xcap::FrameBufferPool::new(3);
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    let (recorder, frames) = {
-        let options = xcap::VideoRecorderOptions::default()
-            .fps(fps)
-            .channel_capacity(1)
-            .buffer_pool(pool.clone());
-        monitor
-            .video_recorder_with_options(options)
-            .map_err(|e| format!("Capture vidéo indisponible : {e}"))?
-    };
+    let options = xcap::VideoRecorderOptions::default()
+        .fps(fps)
+        .captures_cursor(config.show_cursor)
+        .channel_capacity(1)
+        .buffer_pool(pool.clone());
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let options = xcap::VideoRecorderOptions::default()
+        .fps(fps)
+        .captures_cursor(config.show_cursor);
+
     let (recorder, frames) = monitor
-        .video_recorder()
+        .video_recorder_with_options(options)
         .map_err(|e| format!("Capture vidéo indisponible : {e}"))?;
     recorder
         .start()
@@ -270,13 +500,9 @@ where
     let recycle = |_raw: Vec<u8>| {};
 
     let min_interval = Duration::from_secs_f64(1.0 / fps as f64);
-    let mut last_encode: Option<Instant> = None;
-    let mut last_hash: Option<u64> = None;
-    let mut seq: u64 = 0;
-    let mut window_start = Instant::now();
-    let mut window_frames: u64 = 0;
-    let mut window_bytes: u64 = 0;
-    let mut total_frames: u64 = 0;
+    let accept_interval = min_interval.mul_f64(FPS_GATE_TOLERANCE);
+    let mut last_accepted: Option<Instant> = None;
+    let mut pipeline = FramePipeline::new(config, status, on_frame);
 
     let result: Result<(), String> = (|| {
         loop {
@@ -285,7 +511,10 @@ where
             }
             let frame = match frames.recv_timeout(Duration::from_millis(150)) {
                 Ok(frame) => frame,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    pipeline.update_stats();
+                    continue;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     if stop.load(Ordering::Relaxed) {
                         break Ok(());
@@ -294,77 +523,79 @@ where
                 }
             };
 
-            if let Some(previous) = last_encode {
-                if previous.elapsed() < min_interval {
+            let now = Instant::now();
+            if let Some(previous) = last_accepted {
+                if now.duration_since(previous) < accept_interval {
                     recycle(frame.raw);
                     continue;
                 }
             }
-            if frame.width == 0 || frame.height == 0 {
-                recycle(frame.raw);
-                continue;
-            }
-            // Les trames HDR n'exposent pas de tampon RGBA exploitable ici.
-            let expected = frame.width as usize * frame.height as usize * 4;
-            if frame.raw.len() != expected {
-                recycle(frame.raw);
-                continue;
-            }
+            last_accepted = Some(now);
 
-            // Écran statique : on ne renvoie pas d'image identique.
-            let hash = xxhash_rust::xxh3::xxh3_64(&frame.raw);
-            if last_hash == Some(hash) {
-                recycle(frame.raw);
-                continue;
+            let mut raw = frame.raw;
+            if let Err(error) = pipeline.process(&mut raw, frame.width, frame.height, origin) {
+                recycle(raw);
+                return Err(error);
             }
-
-            let encode_started = Instant::now();
-            let (jpeg, width, height) = encode_rgba_jpeg(
-                &frame.raw,
-                frame.width,
-                frame.height,
-                config.max_width,
-                config.quality,
-            )?;
-            recycle(frame.raw);
-            last_encode = Some(encode_started);
-            last_hash = Some(hash);
-            seq += 1;
-            total_frames += 1;
-
-            let len = jpeg.len() as u64;
-            window_frames += 1;
-            window_bytes += len;
-            on_frame(seq, width, height, jpeg);
-
-            let elapsed = window_start.elapsed();
-            if elapsed >= Duration::from_secs(1) {
-                let secs = elapsed.as_secs_f32();
-                let fps_now = window_frames as f32 / secs;
-                let kbps = window_bytes as f32 * 8.0 / 1000.0 / secs;
-                set_status(
-                    status,
-                    CaptureState::Running { width, height },
-                    fps_now,
-                    kbps,
-                    total_frames,
-                );
-                window_start = Instant::now();
-                window_frames = 0;
-                window_bytes = 0;
-            } else if total_frames == 1 {
-                set_status(
-                    status,
-                    CaptureState::Running { width, height },
-                    0.0,
-                    0.0,
-                    total_frames,
-                );
-            }
+            recycle(raw);
         }
     })();
 
     let _ = recorder.stop();
+    result
+}
+
+fn window_capture_loop<F>(
+    window_id: u32,
+    fps: u32,
+    config: &CaptureConfig,
+    stop: &AtomicBool,
+    status: &Mutex<CaptureStatus>,
+    on_frame: &F,
+) -> Result<(), String>
+where
+    F: Fn(u64, u32, u32, Vec<u8>),
+{
+    // Les captures d'image Wayland (ext-image-copy-capture) composent le
+    // curseur lorsque ce drapeau global est activé.
+    xcap::set_image_capture_cursors(config.show_cursor);
+
+    let result = (|| {
+        let windows = Window::all()
+            .map_err(|e| format!("Impossible de lister les fenêtres : {e}"))?;
+        let window = windows
+            .into_iter()
+            .find(|window| window.id().ok() == Some(window_id))
+            .ok_or_else(|| {
+                "La fenêtre sélectionnée n'est plus disponible. Choisissez une autre fenêtre."
+                    .to_string()
+            })?;
+
+        let interval = Duration::from_secs_f64(1.0 / fps as f64);
+        let mut pipeline = FramePipeline::new(config, status, on_frame);
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break Ok(());
+            }
+            let cycle_start = Instant::now();
+            let image = window.capture_image().map_err(|e| {
+                format!(
+                    "Capture de la fenêtre impossible : {e}. Sous Linux Wayland, le compositeur doit autoriser la capture de fenêtres ; partagez plutôt l'écran si le problème persiste."
+                )
+            })?;
+            let (width, height) = image.dimensions();
+            let mut raw = image.into_raw();
+            let origin = (window.x().unwrap_or(0), window.y().unwrap_or(0));
+            pipeline.process(&mut raw, width, height, origin)?;
+
+            let elapsed = cycle_start.elapsed();
+            if elapsed < interval {
+                thread::sleep(interval - elapsed);
+            }
+        }
+    })();
+
+    xcap::set_image_capture_cursors(false);
     result
 }
 
@@ -423,5 +654,63 @@ mod tests {
             primary: true,
         };
         assert_eq!(info.label(), "HDMI-1 — 1920×1080");
+    }
+
+    #[test]
+    fn window_label_prefers_title_and_app() {
+        let info = WindowInfo {
+            id: 7,
+            title: "Document".into(),
+            app_name: "LibreOffice".into(),
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(info.label(), "Document — LibreOffice");
+        let same = WindowInfo {
+            id: 8,
+            title: "firefox".into(),
+            app_name: "firefox".into(),
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(same.label(), "firefox");
+        let long = WindowInfo {
+            id: 9,
+            title: "x".repeat(100),
+            app_name: String::new(),
+            width: 800,
+            height: 600,
+        };
+        assert!(long.label().chars().count() <= 64);
+    }
+
+    #[test]
+    fn pipeline_skips_identical_frames_and_counts_new_ones() {
+        let config = CaptureConfig {
+            monitor_id: None,
+            window_id: None,
+            fps: 30,
+            quality: 70,
+            max_width: 0,
+            show_cursor: false,
+        };
+        let status = Mutex::new(CaptureStatus::default());
+        let frames = Mutex::new(Vec::<u64>::new());
+        let on_frame = |seq: u64, _w: u32, _h: u32, _jpeg: Vec<u8>| {
+            frames.lock().unwrap().push(seq);
+        };
+        let mut pipeline = FramePipeline::new(&config, &status, &on_frame);
+        let mut first = sample_rgba(32, 24);
+        pipeline.process(&mut first, 32, 24, (0, 0)).unwrap();
+        pipeline.process(&mut first, 32, 24, (0, 0)).unwrap();
+        let mut second = sample_rgba(32, 24);
+        second[0] = second[0].wrapping_add(120);
+        pipeline.process(&mut second, 32, 24, (0, 0)).unwrap();
+        assert_eq!(*frames.lock().unwrap(), vec![1, 2]);
+        // Le compteur de statut n'est rafraîchi qu'une fois par seconde.
+        assert_eq!(status.lock().unwrap().frames, 1);
+        // Une taille incohérente est ignorée sans erreur.
+        let mut bad = vec![0u8; 10];
+        pipeline.process(&mut bad, 32, 24, (0, 0)).unwrap();
     }
 }
