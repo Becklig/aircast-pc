@@ -15,14 +15,16 @@ AirCast PC est prévu pour **Windows** et **Linux** : un PC diffuse son écran, 
 - Capture d'un écran précis (multi-écrans) **ou d'une seule application (fenêtre)**, sous Windows (DXGI/WGC) et Linux (X11, KDE/GNOME Wayland via PipeWire, le portail du bureau et ext-image-copy-capture).
 - Réglages de diffusion : fluidité de **5 à 60 images/s** (30 images/s par défaut), qualité JPEG de **30 à 90 %**, résolution maximale (960, 1280, 1600, 1920 px ou originale), port TCP.
 - Option **Afficher le curseur de la souris** pour l'inclure dans l'image partagée (écran ou fenêtre).
-- **Faible latence** : protocole v2 avec accusé de réception par image ; l'hôte n'envoie la trame suivante qu'une fois la précédente décodée par le spectateur et saute les images intermédiaires. Rétrocompatible avec les clients et hôtes 1.1.0 (repli automatique sur le protocole v1).
+- Option **Partager l'audio du système** : le son du PC hôte (PCM 48 kHz stéréo 16 bits, paquets de 20 ms) est envoyé avec l'image aux spectateurs récents et lu automatiquement. Capture WASAPI en boucle sous Windows, `parec`/`pw-record` sous Linux ; lecture `paplay`/`pacat`/`pw-play`/`aplay` sous Linux, WASAPI sous Windows. L'état de l'audio (actif, désactivé, erreur) est affiché dans la carte **Code de sécurité & Adresse**.
+- **Faible latence** : protocole v3 avec accusé de réception par image et paquets audio entrelacés ; l'hôte n'envoie la trame suivante qu'une fois la précédente décodée par le spectateur et saute les images intermédiaires. Rétrocompatible avec les clients et hôtes 1.1.0 à 1.3.0 (repli automatique sur les protocoles v2 puis v1 ; les anciens spectateurs ne reçoivent jamais d'audio).
+- **Dix thèmes de couleurs** sélectionnables dans **Réglages** : Nordic Dark (Bleu Polaire, par défaut), Amethyst Night (Violet & Néon), Crisp Light (Clair Épuré), Cyber Teal (Cyan & Pétrole), Carbon & Amber (Noir & Orange Électrique), Forest Moss (Vert Émeraude & Sauge), Warm Cream & Navy (Sable & Indigo), Solarized Dark (Bleu Abysse & Turquoise), Dracula / Retro Cyber (Mauve & Rose) et Monochrome Stealth (Gris Acier & Blanc). Le thème choisi est conservé d'une session à l'autre.
 - **Découverte automatique** : le spectateur détecte les PC qui partagent leur écran sur le réseau local (UDP 47801), sans saisir d'adresse IP ; la saisie manuelle reste disponible.
 - Code de sécurité à **6 chiffres**, régénérable, et adresse locale copiable en un clic.
 - Plusieurs spectateurs simultanés, chacun recevant toujours la dernière image disponible.
 - Les images identiques ne sont pas réenvoyées : un écran statique ne consomme presque rien.
-- Statistiques en direct : images/s, débit (kb/s), résolution, nombre de spectateurs.
+- Statistiques en direct : images/s, débit (kb/s), résolution, nombre de spectateurs et indicateur audio.
 - Affichage **plein écran** (bouton, double-clic, `F11`, sortie avec `Échap`).
-- **Réglages persistants** : fluidité, qualité, résolution, curseur et port sont conservés d'une session à l'autre ; lancement automatique à l'ouverture de session et vérification des mises à jour au démarrage configurables.
+- **Réglages persistants** : thème de l'interface, partage de l'audio, fluidité, qualité, résolution, curseur et port sont conservés d'une session à l'autre ; lancement automatique à l'ouverture de session et vérification des mises à jour au démarrage configurables.
 - **Raccourcis clavier** : `Ctrl+Maj+S` démarre ou arrête le partage, `Ctrl+H` réduit l'application, `F11` bascule le plein écran de la visionneuse.
 - **Mises à jour intégrées** : AirCast PC vérifie discrètement au démarrage si une nouvelle version est publiée sur GitHub (option désactivable dans **Réglages**) ; un bouton **Mise à jour** apparaît dans l'en-tête et la section **Mise à jour & Système** des Réglages permet de la télécharger et de l'installer.
 - Messages d'erreur et interface entièrement en français.
@@ -59,15 +61,34 @@ La vérification et le téléchargement utilisent `curl` (présent sur Windows 1
 
 1. **Sur le PC à partager** : ouvrez AirCast PC, onglet **Partager** (barre latérale).
    - Dans **Écran & Résolution**, choisissez la source : **Écran complet** ou **Application (fenêtre)** (liste des fenêtres avec bouton **Actualiser**), puis l'écran ou la fenêtre à partager.
-   - Réglez la fluidité (30 images/s par défaut, jusqu'à 60), la qualité, la résolution maximale et le port (47800 par défaut). Cochez **Afficher le curseur de la souris** si besoin.
+   - Réglez la fluidité (30 images/s par défaut, jusqu'à 60), la qualité, la résolution maximale et le port (47800 par défaut). Cochez **Afficher le curseur de la souris** et/ou **Partager l'audio du système** si besoin (le son est transmis aux spectateurs AirCast PC 1.4 ou plus récent).
    - Cliquez sur **Démarrer le partage** dans la carte **Code de sécurité & Adresse**.
    - Relevez le **code de sécurité** à 6 chiffres et l'**adresse** affichée (par exemple `192.168.1.20:47800`).
    - Sous Linux Wayland, le bureau peut demander l'autorisation de partager l'écran ou la fenêtre : acceptez-la.
 2. **Sur l'autre PC** (sur le même réseau local) : ouvrez AirCast PC, onglet **Regarder**.
    - Le PC hôte apparaît automatiquement dans **PC détectés sur le réseau local** : cliquez sur **Rejoindre** (ou sur la ligne) pour remplir l'adresse ; si le code est déjà saisi, la connexion démarre immédiatement. Vous pouvez aussi saisir l'adresse affichée dans **Connexion manuelle** (le port `:47800` peut être omis s'il s'agit du port par défaut).
-   - Saisissez le code de sécurité et cliquez sur **Se connecter**. L'image apparaît dès que l'écran partagé change.
+   - Saisissez le code de sécurité et cliquez sur **Se connecter**. L'image apparaît dès que l'écran partagé change et le son est lu automatiquement si l'hôte l'a activé. La mention **Audio actif** confirme la réception des paquets audio ; **Audio indisponible** signale un problème de lecture (survolez pour le détail).
 3. **Plein écran** : bouton **Plein écran (F11)** ou double-clic sur la vidéo. `F11` ou `Échap` en sortent ; `Échap` met également fin à la connexion.
-4. **Réglages** : l'onglet **Réglages** regroupe les options générales (curseur, lancement automatique à l'ouverture de session, vérification des mises à jour au démarrage), la liste des raccourcis clavier et la section **Mise à jour & Système** (version installée, recherche de mises à jour). Cliquez sur **Enregistrer** pour confirmer ; les réglages sont également conservés à la fermeture de l'application. **Réinitialiser par défaut** restaure les valeurs d'origine (30 images/s, qualité 70 %, résolution 1280 px, port 47800).
+4. **Réglages** : l'onglet **Réglages** regroupe le choix du **thème de l'interface** (10 palettes), les options générales (curseur, partage de l'audio, lancement automatique à l'ouverture de session, vérification des mises à jour au démarrage), la liste des raccourcis clavier et la section **Mise à jour & Système** (version installée, recherche de mises à jour). Cliquez sur **Enregistrer** pour confirmer ; les réglages sont également conservés à la fermeture de l'application. **Réinitialiser par défaut** restaure les valeurs d'origine (thème Nordic Dark, 30 images/s, qualité 70 %, résolution 1280 px, port 47800, curseur masqué, audio désactivé).
+
+### Thèmes de l'interface
+
+Le thème se choisit dans **Réglages → Thème de l'interface** et s'applique immédiatement à toute l'application (le choix est conservé à l'enregistrement ou à la fermeture) :
+
+| Thème | Palette |
+| --- | --- |
+| **Nordic Dark** (défaut) | Bleu Polaire — bleu nuit et accent bleu |
+| **Amethyst Night** | Violet & Néon — violet profond et accents violet/rose |
+| **Crisp Light** | Clair Épuré — gris clair/blanc et accent bleu |
+| **Cyber Teal** | Cyan & Pétrole — pétrole sombre et cyan vif |
+| **Carbon & Amber** | Noir & Orange Électrique — anthracite et orange |
+| **Forest Moss** | Vert Émeraude & Sauge — vert sombre et émeraude |
+| **Warm Cream & Navy** | Sable & Indigo — crème clair et bleu marine |
+| **Solarized Dark** | Bleu Abysse & Turquoise — bleu océan profond et turquoise |
+| **Dracula / Retro Cyber** | Mauve & Rose — violet sombre et rose/magenta |
+| **Monochrome Stealth** | Gris Acier & Blanc — noir/gris et accent blanc |
+
+<img src="docs/screenshot-theme-clair.png" alt="Thème Crisp Light" width="640">
 
 ### Remarques utiles
 
@@ -77,6 +98,7 @@ La vérification et le téléchargement utilisent `curl` (présent sur Windows 1
 - Raccourcis globaux à l'application : `Ctrl+Maj+S` démarre ou arrête le partage, `Ctrl+H` réduit la fenêtre, `F11` passe la visionneuse en plein écran (`Échap` ou `F11` pour en sortir).
 - Le partage s'arrête et libère le port dès que vous cliquez sur **Arrêter le partage** ou fermez l'application.
 - **Curseur** : sous Linux Wayland (KDE Plasma, portail xdg-desktop-portal), le curseur est dessiné par le compositeur lorsque l'option est activée. Sous X11 et Windows, AirCast PC l'incruste lui-même dans l'image. Certains curseurs matériels ou applications en plein écran exclusif peuvent ne pas être capturés.
+- **Audio du système** : l'option est désactivée pendant un partage ; modifiez-la avant de démarrer. Sous Windows, la capture utilise la boucle WASAPI du périphérique de lecture par défaut (aucune installation supplémentaire). Sous Linux, installez les outils PulseAudio ou PipeWire : `pulseaudio-utils` (`parec`, `paplay`, `pacat`) ou `pipewire-bin` (`pw-record`, `pw-play`) ; `parec --device=@DEFAULT_MONITOR@` capture la sortie par défaut et `aplay`/`pacat` servent de repli à la lecture. Le niveau sonore est celui de la sortie système du PC hôte. Les spectateurs antérieurs à la 1.4.0 continuent de recevoir uniquement l'image.
 - **Fenêtre** : la capture d'une application est dynamique (elle suit la fenêtre et ses redimensionnements). Si la fenêtre est fermée, le partage affiche une erreur et s'arrête. Sous Wayland, certains compositeurs limitent la liste ou la capture des fenêtres ; dans ce cas, partagez l'écran complet.
 - La fluidité réelle dépend du débit réseau, de la puissance du PC et de la source : 30 images/s est un bon compromis, 60 images/s demande un réseau local rapide et une résolution raisonnable.
 
@@ -112,7 +134,10 @@ La vérification et le téléchargement utilisent `curl` (présent sur Windows 1
 | Le PC hôte n'apparaît pas dans la liste | Vérifiez que le partage est démarré, que les deux PC sont sur le même réseau et que le pare-feu autorise l'UDP 47801. Saisissez l'adresse manuellement si nécessaire. |
 | Curseur absent de l'image | Activez **Afficher le curseur de la souris** avant de démarrer le partage. Sous X11/Windows, le curseur est incrusté au moment de la capture ; sous Wayland, il dépend du compositeur. |
 | Fenêtre introuvable ou capture de fenêtre refusée | Sous Linux Wayland, la capture de fenêtres dépend du compositeur. Partagez l'écran complet si la fenêtre n'est pas proposée ou si la capture échoue. |
-| Latence élevée ou images saccadées | Le protocole v2 limite la latence en n'envoyant la trame suivante qu'après décodage. Réduisez la résolution maximale, la qualité ou la fluidité, et vérifiez le débit Wi-Fi. |
+| Latence élevée ou images saccadées | Le protocole v2/v3 limite la latence en n'envoyant la trame suivante qu'après décodage. Réduisez la résolution maximale, la qualité ou la fluidité, et vérifiez le débit Wi-Fi. |
+| Aucun son chez le spectateur | Vérifiez que **Partager l'audio du système** est coché sur l'hôte avant de démarrer le partage, que le spectateur utilise AirCast PC 1.4.0 ou plus récent, que le volume du PC hôte et du PC spectateur n'est pas coupé et qu'un flux audio est bien lu sur l'hôte. Sous Linux, installez `pulseaudio-utils` ou `pipewire-bin`. |
+| « Audio du système : indisponible » sur l'hôte | Sous Linux, vérifiez la présence de `parec` ou `pw-record` et le bon fonctionnement de PulseAudio/PipeWire (`pactl info`). Sous Windows, vérifiez qu'un périphérique de lecture par défaut est actif. Le partage vidéo continue même si l'audio échoue. |
+| « Audio indisponible » chez le spectateur | Le flux audio arrive mais sa lecture a échoué : sous Linux, installez `pulseaudio-utils` (`paplay`) ou `pipewire-bin` (`pw-play`), ou vérifiez qu'`aplay` peut lire le périphérique par défaut. Survolez la mention pour afficher le message d'erreur. |
 | La mise à jour ne se lance pas | Vérifiez la connexion Internet et que `curl` (ou PowerShell sous Windows) est disponible, puis réessayez ; vous pouvez aussi télécharger le paquet manuellement depuis la page des releases. |
 | Écran HDR | Les captures HDR ne sont pas prises en charge ; désactivez le HDR sur l'écran partagé si l'image reste noire. |
 
@@ -153,7 +178,7 @@ Lancer les tests (protocole, encodage JPEG, hôte/spectateur de bout en bout, et
 cargo test
 ```
 
-Un test optionnel de rendu hors écran de l'interface (nécessite un backend Vulkan, par exemple Mesa lavapipe) génère des captures des écrans principaux (Partager, Regarder, Réglages, diffusion, plein écran, mise à jour) dans `target/ui-shots` :
+Un test optionnel de rendu hors écran de l'interface (nécessite un backend Vulkan, par exemple Mesa lavapipe) génère des captures des écrans principaux (Partager, Regarder, Réglages, diffusion, plein écran, mise à jour, thème clair) dans `target/ui-shots` :
 
 ```bash
 cargo test render_ui_screenshots -- --ignored
@@ -179,7 +204,7 @@ L'exécutable obtenu est `target/x86_64-pc-windows-gnu/release/aircast-pc.exe`. 
 Le script `scripts/build-release.sh` construit l'exécutable Linux, puis (si les outils sont présents) les paquets `.deb`, `.rpm`, `.AppImage`, ainsi que l'installateur et le portable Windows :
 
 ```bash
-export VERSION=1.3.0
+export VERSION=1.4.0
 export PKG_CONFIG_PATH=/chemin/vers/pipewire/lib/pkgconfig   # si nécessaire
 export ZIG=/chemin/vers/zig
 export PATH="/chemin/vers/cargo-zigbuild:$PATH"
@@ -199,15 +224,17 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 ├── build.rs                    Ressources Windows (icône, version)
 ├── src/
 │   ├── main.rs                 Point d'entrée, options --help/--version/--probe
-│   ├── app.rs                  Interface graphique egui (barre latérale, 3 onglets, réglages)
-│   ├── protocol.rs             Protocole binaire AirCast v1/v2 (hello, trames JPEG, accusés)
+│   ├── app.rs                  Interface graphique egui (barre latérale, 3 onglets, thèmes, réglages)
+│   ├── theme.rs                Dix palettes de couleurs sélectionnables
+│   ├── audio.rs                Capture/lecture de l'audio système (WASAPI, parec/pw-record, paplay…)
+│   ├── protocol.rs             Protocole binaire AirCast v1/v2/v3 (hello, vidéo JPEG, accusés, audio PCM)
 │   ├── net.rs                  Adresses IPv4 locales et nom du PC
-│   ├── settings.rs             Préférences persistantes et lancement automatique
+│   ├── settings.rs             Préférences persistantes (dont audio et thème) et lancement automatique
 │   ├── discovery.rs            Découverte UDP 47801 des hôtes sur le réseau local
 │   ├── cursor.rs               Incrustation du curseur (X11 XFixes, Windows Win32)
 │   ├── capture.rs              Capture écran/fenêtre, redimensionnement SIMD, JPEG, anti-doublon xxh3
-│   ├── host.rs                 Serveur TCP, authentification, envoi aux spectateurs (v1/v2)
-│   ├── viewer.rs               Client TCP, connexion, réception, décodage JPEG, repli v1
+│   ├── host.rs                 Serveur TCP, authentification, envoi aux spectateurs (v1/v2/v3 + audio)
+│   ├── viewer.rs               Client TCP, connexion, réception, décodage JPEG, lecture audio, repli v2/v1
 │   └── update.rs               Vérification GitHub, téléchargement et installation des mises à jour
 ├── vendor/xcap/                xcap 0.11 patché (curseur KDE/portail et capture de fenêtres)
 ├── assets/                     Icônes (PNG 32→512, ICO)
@@ -225,19 +252,23 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 ### Fonctionnement interne
 
 - Un **fil de capture** unique capture l'écran via `xcap::Monitor::video_recorder_with_options` (curseur demandé au compositeur sous Wayland, cadence plafonnée et tampons réutilisés sous Windows/macOS) ou une fenêtre via `xcap::Window::capture_image` à la cadence demandée. Il ignore les images identiques (empreinte xxHash3), réduit l'image si besoin avec `fast_image_resize` (SIMD) et l'encode en JPEG avec `jpeg-encoder` (SIMD). Sous X11/Windows, le curseur est incrusté avant l'encodage si l'option est activée. La dernière trame encodée est publiée dans un `Hub` partagé (mutex + variable de condition).
-- Un **fil d'écoute** accepte les connexions TCP. Chaque spectateur authentifié reçoit un fil dédié : en protocole v2, l'hôte envoie une trame puis attend l'accusé de réception du spectateur avant d'envoyer la trame la plus récente disponible (les images intermédiaires sont sautées) ; en protocole v1 (anciens spectateurs), les trames sont envoyées au fil de l'eau. Un spectateur lent ne bloque ni la capture ni les autres spectateurs.
+- Un **fil de capture audio** est démarré uniquement si **Partager l'audio du système** est activé. Sous Linux, il lance `parec` sur le moniteur par défaut (repli `pw-record`) et découpe le flux en paquets PCM 16 bits stéréo 48 kHz de 20 ms. Sous Windows, il capture la sortie par défaut par WASAPI en mode boucle, convertit le format de mixage (fréquence, canaux, entier/flottant) en PCM du protocole et découpe les paquets. Les paquets sont publiés dans une file bornée du `Hub` (environ 2 secondes, les plus anciens sont abandonnés). L'état de la capture (démarrage, actif, indisponible/erreur) est remonté à l'interface.
+- Un **fil d'écoute** accepte les connexions TCP. Chaque spectateur authentifié reçoit un fil dédié : en protocole v3, l'hôte envoie une trame puis attend l'accusé de réception du spectateur avant d'envoyer la trame la plus récente disponible (les images intermédiaires sont sautées) tout en continuant à envoyer les paquets audio pendant cette attente ; en protocole v2, même contrôle de flux sans audio ; en protocole v1 (anciens spectateurs), les trames sont envoyées au fil de l'eau sans audio. Un spectateur lent ne bloque ni la capture ni les autres spectateurs.
 - Un **répondeur de découverte** écoute les requêtes UDP sur le port 47801 et répond avec le nom du PC et son port TCP.
-- Côté **spectateur**, un fil dédié gère la connexion (négociation v2 avec repli automatique en v1 face à un hôte 1.1.0), l'authentification, la réception, le **décodage JPEG** en pixels RGB et l'envoi des accusés de réception ; il ne conserve que la dernière image décodée (les images intermédiaires sont remplacées si l'interface est en retard) et réveille egui. Un second fil écoute les annonces UDP des hôtes. L'interface convertit directement les pixels RGB en texture GPU et les affiche, sans accumulation de retard.
+- Côté **spectateur**, un fil dédié gère la connexion (négociation v3, avec repli automatique en v2 puis en v1 face à un hôte 1.1.0 à 1.3.0), l'authentification, la réception, le **décodage JPEG** en pixels RGB et l'envoi des accusés de réception ; il ne conserve que la dernière image décodée (les images intermédiaires sont remplacées si l'interface est en retard) et réveille egui. Les paquets audio v3 sont poussés dans un lecteur à file bornée (environ 1 seconde, les paquets les plus anciens sont sautés pour limiter la latence) qui ne démarre le processus ou le flux de lecture qu'au premier paquet reçu : `paplay`/`pacat`/`pw-play`/`aplay` sous Linux, WASAPI sous Windows. Un second fil écoute les annonces UDP des hôtes. L'interface convertit directement les pixels RGB en texture GPU et les affiche, sans accumulation de retard.
 - **Protocole AirCast** (TCP, entiers en big-endian, port par défaut 47800) :
   ```text
   Client → Hôte :  "AIRC" | version:u16 | code:u32                      (10 octets)
   Hôte → Client :  statut:u8 (0=ok, 1=code incorrect) | longueur_nom:u16 | nom:utf8
   Hôte → Client :  type:u8 (=1) | largeur:u32 | hauteur:u32
                    | séquence:u64 | longueur:u32 | jpeg[...]            (en-tête de 21 octets)
-  // Version 2 uniquement, après chaque trame :
+  // Version 2 et 3, après chaque trame décodée :
   Client → Hôte :  type:u8 (=2) | séquence:u64                          (9 octets)
+  // Version 3 uniquement, entrelacé avec la vidéo :
+  Hôte → Client :  type:u8 (=2) | séquence:u64 | longueur:u32
+                   | pcm_s16le[...]                                     (en-tête de 13 octets)
   ```
-  La version `1` (sans accusé de réception) reste acceptée par l'hôte et utilisée automatiquement par le spectateur face à un hôte 1.1.0. La version `2` ajoute le contrôle de flux par accusé de réception.
+  La version `1` (sans accusé de réception) reste acceptée par l'hôte et utilisée automatiquement par le spectateur face à un hôte 1.1.0. La version `2` ajoute le contrôle de flux par accusé de réception. La version `3` ajoute l'audio PCM 48 kHz stéréo 16 bits par paquets de 20 ms (960 trames, 3840 octets) ; les hôtes et spectateurs antérieurs négocient naturellement les versions 2 ou 1 et ne reçoivent jamais de paquets audio.
 - **Découverte AirCast** (UDP, port 47801) :
   ```text
   Spectateur → diffusion locale :  "AIRC-DISCOVER-1"

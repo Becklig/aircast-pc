@@ -1,5 +1,5 @@
 # Configuration nFPM pour générer les paquets .deb et .rpm d'AirCast PC.
-# Variables attendues : ROOT (racine du dépôt), VERSION (ex. 1.3.0).
+# Variables attendues : ROOT (racine du dépôt), VERSION (ex. 1.4.0).
 name: aircast-pc
 arch: amd64
 platform: linux
@@ -14,7 +14,8 @@ description: |
   Partage d'écran PC à PC sur le réseau local.
   AirCast PC diffuse l'écran d'un ordinateur Windows ou Linux vers un autre
   ordinateur du même réseau local, avec code de sécurité à 6 chiffres,
-  affichage plein écran et réglages de fluidité, qualité et résolution.
+  affichage plein écran, partage optionnel de l'audio du système et thèmes
+  de couleurs sélectionnables.
   Fonctionne sous X11 et Wayland (via PipeWire/portail selon l'environnement).
 
 contents:

@@ -1,11 +1,13 @@
 //! Interface graphique (egui / eframe) d'AirCast PC.
 
+use crate::audio::AudioStatus;
 use crate::capture::{self, CaptureConfig, CaptureState, CaptureStatus, MonitorInfo, WindowInfo};
 use crate::discovery::{self, DiscoveredHost, DiscoveryHandle};
 use crate::host::{start_host, HostConfig, HostHandle};
 use crate::net;
 use crate::protocol::{display_code, parse_code, random_code};
 use crate::settings::{self, Settings};
+use crate::theme::{self, Theme};
 use crate::update::{self, CheckOutcome, InstallOutcome, ReleaseInfo, UpdateMsg};
 use crate::viewer::{connect_viewer, resolve_address, ViewerEvent, ViewerHandle};
 use eframe::egui::{
@@ -15,24 +17,9 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-const BG: Color32 = Color32::from_rgb(14, 21, 31);
-const SIDEBAR_BG: Color32 = Color32::from_rgb(17, 25, 36);
-const HEADER_BG: Color32 = Color32::from_rgb(20, 28, 39);
-const CARD: Color32 = Color32::from_rgb(22, 31, 43);
-const CARD_SOFT: Color32 = Color32::from_rgb(30, 41, 57);
-const FIELD_BG: Color32 = Color32::from_rgb(16, 23, 34);
-const BORDER: Color32 = Color32::from_rgb(38, 52, 70);
-const BORDER_SOFT: Color32 = Color32::from_rgb(30, 41, 56);
-const TEXT: Color32 = Color32::from_rgb(233, 238, 247);
-const MUTED: Color32 = Color32::from_rgb(140, 155, 177);
-const ACCENT: Color32 = Color32::from_rgb(65, 121, 230);
-const ACCENT_SOFT: Color32 = Color32::from_rgb(32, 51, 86);
-const SELECTED_BG: Color32 = Color32::from_rgb(30, 45, 68);
-const SUCCESS: Color32 = Color32::from_rgb(62, 207, 142);
-const DANGER: Color32 = Color32::from_rgb(255, 107, 107);
-const DANGER_BG: Color32 = Color32::from_rgb(52, 24, 34);
-const DANGER_BORDER: Color32 = Color32::from_rgb(130, 58, 70);
-const WARNING: Color32 = Color32::from_rgb(255, 180, 84);
+fn th() -> Theme {
+    theme::active()
+}
 
 const MAX_WIDTH_OPTIONS: [(u32, &str); 5] = [
     (960, "960 px — léger"),
@@ -88,6 +75,7 @@ struct HostViewInfo {
     status: CaptureStatus,
     frames_sent: u64,
     bytes_sent: u64,
+    audio_status: AudioStatus,
 }
 
 pub struct AirCastApp {
@@ -105,6 +93,7 @@ pub struct AirCastApp {
     quality: u8,
     max_width: u32,
     show_cursor: bool,
+    share_audio: bool,
     port: u16,
     code: u32,
     host: Option<HostHandle>,
@@ -127,6 +116,8 @@ pub struct AirCastApp {
     rx_fps: f32,
     rx_kbps: f32,
     rx_last_res: Option<(u32, u32)>,
+    rx_audio_packets: u64,
+    rx_audio_error: Option<String>,
     // Retour visuel des boutons « Copier »
     copied_at: Option<(Instant, String)>,
     // Réglages généraux
@@ -135,6 +126,7 @@ pub struct AirCastApp {
     autostart_error: Option<String>,
     settings_saved_at: Option<Instant>,
     settings_error: Option<String>,
+    theme_id: String,
     // Mises à jour
     update_state: UpdateState,
     update_rx: Option<Receiver<UpdateMsg>>,
@@ -147,13 +139,13 @@ pub struct AirCastApp {
 impl AirCastApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = cc.egui_ctx.clone();
-        setup_style(&ctx);
-
         let loaded = if cfg!(test) {
             Settings::default()
         } else {
             Settings::load()
         };
+        theme::set_active(theme::by_id(&loaded.theme));
+        setup_style(&ctx);
         let mut app = Self {
             tab: Tab::Share,
             monitors: Vec::new(),
@@ -167,6 +159,7 @@ impl AirCastApp {
             quality: loaded.quality,
             max_width: loaded.max_width,
             show_cursor: loaded.show_cursor,
+            share_audio: loaded.share_audio,
             port: loaded.port,
             code: random_code(),
             host: None,
@@ -191,6 +184,8 @@ impl AirCastApp {
             rx_fps: 0.0,
             rx_kbps: 0.0,
             rx_last_res: None,
+            rx_audio_packets: 0,
+            rx_audio_error: None,
             copied_at: None,
             check_updates_on_start: loaded.check_updates_on_start,
             autostart_enabled: if cfg!(test) {
@@ -201,6 +196,7 @@ impl AirCastApp {
             autostart_error: None,
             settings_saved_at: None,
             settings_error: None,
+            theme_id: loaded.theme.clone(),
             update_state: UpdateState::Idle,
             update_rx: None,
             update_generation: 0,
@@ -224,8 +220,10 @@ impl AirCastApp {
             quality: self.quality,
             max_width: self.max_width,
             show_cursor: self.show_cursor,
+            share_audio: self.share_audio,
             port: self.port,
             check_updates_on_start: self.check_updates_on_start,
+            theme: self.theme_id.clone(),
         }
     }
 
@@ -249,10 +247,25 @@ impl AirCastApp {
         self.quality = defaults.quality;
         self.max_width = defaults.max_width;
         self.show_cursor = defaults.show_cursor;
+        self.share_audio = defaults.share_audio;
         self.port = defaults.port;
         self.check_updates_on_start = defaults.check_updates_on_start;
+        self.theme_id = defaults.theme.clone();
+        theme::set_active(theme::by_id(&self.theme_id));
+        setup_style(&self.ctx_handle);
+        self.ctx_handle.request_repaint();
         self.settings_saved_at = None;
         self.settings_error = None;
+    }
+
+    fn apply_theme(&mut self, theme: Theme) {
+        if self.theme_id == theme.id {
+            return;
+        }
+        self.theme_id = theme.id.to_string();
+        theme::set_active(theme);
+        setup_style(&self.ctx_handle);
+        self.ctx_handle.request_repaint();
     }
 
     fn refresh_monitors(&mut self) {
@@ -334,6 +347,7 @@ impl AirCastApp {
                 max_width: self.max_width,
                 show_cursor: self.show_cursor,
             },
+            share_audio: self.share_audio,
         };
         match start_host(config) {
             Ok(host) => self.host = Some(host),
@@ -353,6 +367,8 @@ impl AirCastApp {
         self.rx_fps = 0.0;
         self.rx_kbps = 0.0;
         self.rx_last_res = None;
+        self.rx_audio_packets = 0;
+        self.rx_audio_error = None;
     }
 
     fn start_viewer(&mut self) {
@@ -400,6 +416,8 @@ impl AirCastApp {
     fn poll_viewer(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
         let mut latest_frame = None;
+        let mut audio_packets = None;
+        let mut audio_error = None;
         if let Some(viewer) = &self.viewer {
             while let Ok(event) = viewer.events.try_recv() {
                 events.push(event);
@@ -407,6 +425,12 @@ impl AirCastApp {
             // Une seule trame est conservée par le spectateur : on affiche
             // toujours la plus récente et on saute les images intermédiaires.
             latest_frame = viewer.take_frame();
+            audio_packets = Some(viewer.audio_packets());
+            audio_error = viewer.audio_error();
+        }
+        if let Some(packets) = audio_packets {
+            self.rx_audio_packets = packets;
+            self.rx_audio_error = audio_error;
         }
         let mut error: Option<String> = None;
         for event in events {
@@ -582,7 +606,7 @@ impl AirCastApp {
                     ui.label(
                         RichText::new("Recherche d'une nouvelle version sur GitHub…")
                             .size(13.5)
-                            .color(MUTED),
+                            .color(th().muted),
                     );
                 });
             }
@@ -590,13 +614,13 @@ impl AirCastApp {
                 ui.label(
                     RichText::new(format!("Vous utilisez la dernière version ({latest})."))
                         .size(14.0)
-                        .color(SUCCESS),
+                        .color(th().success),
                 );
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("AirCast PC vérifie les mises à jour auprès de GitHub.")
                         .size(12.5)
-                        .color(MUTED),
+                        .color(th().muted),
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -613,13 +637,13 @@ impl AirCastApp {
                     RichText::new(format!("La version {} est disponible.", release.version))
                         .size(15.5)
                         .strong()
-                        .color(SUCCESS),
+                        .color(th().success),
                 );
                 if !release.notes.is_empty() {
                     ui.add_space(8.0);
                     Frame::new()
-                        .fill(FIELD_BG)
-                        .stroke(Stroke::new(1.0, BORDER))
+                        .fill(th().field_bg)
+                        .stroke(Stroke::new(1.0, th().border))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
@@ -627,7 +651,9 @@ impl AirCastApp {
                             egui::ScrollArea::vertical()
                                 .max_height(190.0)
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(&release.notes).size(12.5).color(TEXT));
+                                    ui.label(
+                                        RichText::new(&release.notes).size(12.5).color(th().text),
+                                    );
                                 });
                         });
                 }
@@ -655,7 +681,7 @@ impl AirCastApp {
                     ui.label(
                         RichText::new(format!("Téléchargement de la version {}…", release.version))
                             .size(13.5)
-                            .color(MUTED),
+                            .color(th().muted),
                     );
                 });
                 ui.add_space(8.0);
@@ -664,7 +690,7 @@ impl AirCastApp {
                         "La mise à jour sera installée automatiquement dès la fin du téléchargement.",
                     )
                     .size(12.5)
-                    .color(MUTED),
+                    .color(th().muted),
                 );
             }
             UpdateState::DownloadedManual {
@@ -676,23 +702,23 @@ impl AirCastApp {
                     RichText::new(format!("La version {version} a été téléchargée."))
                         .size(15.0)
                         .strong()
-                        .color(SUCCESS),
+                        .color(th().success),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(path.display().to_string())
                         .font(FontId::monospace(11.5))
-                        .color(MUTED),
+                        .color(th().muted),
                 );
                 ui.add_space(8.0);
                 Frame::new()
-                    .fill(FIELD_BG)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .fill(th().field_bg)
+                    .stroke(Stroke::new(1.0, th().border))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new(instructions).size(12.5).color(TEXT));
+                        ui.label(RichText::new(instructions).size(12.5).color(th().text));
                     });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -712,7 +738,7 @@ impl AirCastApp {
                             "Installation de la version {version} et redémarrage…"
                         ))
                         .size(13.5)
-                        .color(MUTED),
+                        .color(th().muted),
                     );
                 });
             }
@@ -758,9 +784,9 @@ impl AirCastApp {
                 ui,
                 &label,
                 Some(Icon::Download),
-                ACCENT,
+                th().accent,
                 Stroke::NONE,
-                Color32::WHITE,
+                th().accent_text,
                 Vec2::new(148.0, 32.0),
                 12.5,
             )
@@ -775,9 +801,9 @@ impl AirCastApp {
         egui::Panel::top("header")
             .frame(
                 Frame::new()
-                    .fill(HEADER_BG)
+                    .fill(th().header_bg)
                     .inner_margin(Margin::symmetric(18, 10))
-                    .stroke(Stroke::new(1.0, BORDER_SOFT)),
+                    .stroke(Stroke::new(1.0, th().border_soft)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -786,11 +812,16 @@ impl AirCastApp {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
-                        ui.label(RichText::new("AirCast PC").size(18.5).strong().color(TEXT));
+                        ui.label(
+                            RichText::new("AirCast PC")
+                                .size(18.5)
+                                .strong()
+                                .color(th().text),
+                        );
                         ui.label(
                             RichText::new("Partage d'écran local")
                                 .size(11.0)
-                                .color(MUTED),
+                                .color(th().muted),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -801,7 +832,11 @@ impl AirCastApp {
                             Icon::Wifi,
                             rect.center(),
                             18.0,
-                            if self.host.is_some() { SUCCESS } else { MUTED },
+                            if self.host.is_some() {
+                                th().success
+                            } else {
+                                th().muted
+                            },
                         );
                         ui.add_space(4.0);
                         self.show_update_badge(ui);
@@ -816,9 +851,9 @@ impl AirCastApp {
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(SIDEBAR_BG)
+                    .fill(th().sidebar_bg)
                     .inner_margin(Margin::symmetric(10, 14))
-                    .stroke(Stroke::new(1.0, BORDER_SOFT)),
+                    .stroke(Stroke::new(1.0, th().border_soft)),
             )
             .show(ui, |ui| {
                 ui.add_space(2.0);
@@ -831,7 +866,7 @@ impl AirCastApp {
                     ui.label(
                         RichText::new(format!("v{}", update::CURRENT_VERSION))
                             .size(11.0)
-                            .color(MUTED),
+                            .color(th().muted),
                     );
                 });
             });
@@ -843,9 +878,9 @@ impl AirCastApp {
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         let hovered = response.hovered();
         let bg = if selected {
-            SELECTED_BG
+            th().selected_bg
         } else if hovered {
-            Color32::from_rgb(24, 34, 49)
+            th().hover_bg
         } else {
             Color32::TRANSPARENT
         };
@@ -853,7 +888,7 @@ impl AirCastApp {
         if bg != Color32::TRANSPARENT {
             painter.rect_filled(rect, CornerRadius::same(10), bg);
         }
-        let icon_color = if selected { ACCENT } else { MUTED };
+        let icon_color = if selected { th().accent } else { th().muted };
         draw_icon(
             painter,
             icon,
@@ -866,7 +901,7 @@ impl AirCastApp {
             egui::Align2::CENTER_CENTER,
             label,
             FontId::proportional(11.5),
-            if selected { Color32::WHITE } else { MUTED },
+            if selected { th().text } else { th().muted },
         );
         if response.clicked() && !selected {
             self.switch_tab(tab);
@@ -910,6 +945,7 @@ impl AirCastApp {
             status: host.capture_status(),
             frames_sent: host.frames_sent(),
             bytes_sent: host.bytes_sent(),
+            audio_status: host.audio_status(),
         });
         let port = host_view
             .as_ref()
@@ -930,8 +966,8 @@ impl AirCastApp {
             ui.add_space(10.0);
 
             Frame::new()
-                .fill(FIELD_BG)
-                .stroke(Stroke::new(1.0, BORDER))
+                .fill(th().field_bg)
+                .stroke(Stroke::new(1.0, th().border))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
@@ -941,7 +977,7 @@ impl AirCastApp {
                             RichText::new("CODE DE SÉCURITÉ")
                                 .size(11.0)
                                 .strong()
-                                .color(MUTED)
+                                .color(th().muted)
                                 .extra_letter_spacing(1.4),
                         );
                         ui.add_space(2.0);
@@ -949,7 +985,7 @@ impl AirCastApp {
                             RichText::new(display_code(code))
                                 .font(FontId::monospace(36.0))
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(th().text),
                         );
                         ui.add_space(6.0);
                         ui.add_enabled_ui(!sharing, |ui| {
@@ -957,9 +993,9 @@ impl AirCastApp {
                                 ui,
                                 "Régénérer",
                                 Some(Icon::Refresh),
-                                CARD_SOFT,
-                                Stroke::new(1.0, BORDER),
-                                TEXT,
+                                th().card_soft,
+                                Stroke::new(1.0, th().border),
+                                th().text,
                                 Vec2::new(126.0, 28.0),
                                 12.5,
                             )
@@ -976,7 +1012,7 @@ impl AirCastApp {
                 RichText::new("ADRESSE DE CE PC :")
                     .size(11.0)
                     .strong()
-                    .color(MUTED)
+                    .color(th().muted)
                     .extra_letter_spacing(1.0),
             );
             ui.add_space(1.0);
@@ -984,13 +1020,13 @@ impl AirCastApp {
                 RichText::new(&primary_address)
                     .font(FontId::monospace(15.5))
                     .strong()
-                    .color(TEXT),
+                    .color(th().text),
             );
             if addresses.len() > 1 {
                 ui.label(
                     RichText::new(format!("Autre adresse : {}:{}", addresses[1], port))
                         .size(11.5)
-                        .color(MUTED),
+                        .color(th().muted),
                 );
             }
             ui.add_space(6.0);
@@ -998,9 +1034,9 @@ impl AirCastApp {
                 ui,
                 "Copier",
                 Some(Icon::Copy),
-                CARD_SOFT,
-                Stroke::new(1.0, BORDER),
-                TEXT,
+                th().card_soft,
+                Stroke::new(1.0, th().border),
+                th().text,
                 Vec2::new(ui.available_width(), 32.0),
                 13.0,
             )
@@ -1014,10 +1050,10 @@ impl AirCastApp {
             match &host_view {
                 Some(info) => {
                     let (state_label, state_color) = match &info.status.state {
-                        CaptureState::Starting => ("Démarrage…", WARNING),
-                        CaptureState::Running { .. } => ("En diffusion", SUCCESS),
-                        CaptureState::Error(_) => ("Capture impossible", DANGER),
-                        CaptureState::Stopped => ("Arrêté", MUTED),
+                        CaptureState::Starting => ("Démarrage…", th().warning),
+                        CaptureState::Running { .. } => ("En diffusion", th().success),
+                        CaptureState::Error(_) => ("Capture impossible", th().danger),
+                        CaptureState::Stopped => ("Arrêté", th().muted),
                     };
                     ui.horizontal(|ui| {
                         status_pill(ui, state_label, state_color);
@@ -1029,9 +1065,9 @@ impl AirCastApp {
                             })
                             .size(12.5)
                             .color(if info.viewers > 0 {
-                                TEXT
+                                th().text
                             } else {
-                                MUTED
+                                th().muted
                             }),
                         );
                     });
@@ -1043,7 +1079,7 @@ impl AirCastApp {
                                     info.status.fps, info.status.kbps, width, height
                                 ))
                                 .size(12.5)
-                                .color(MUTED),
+                                .color(th().muted),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -1052,7 +1088,7 @@ impl AirCastApp {
                                     info.bytes_sent as f64 / 1_048_576.0
                                 ))
                                 .size(11.5)
-                                .color(MUTED),
+                                .color(th().muted),
                             );
                         }
                         CaptureState::Starting => {
@@ -1061,7 +1097,7 @@ impl AirCastApp {
                                 ui.label(
                                     RichText::new("Initialisation de la capture…")
                                         .size(12.5)
-                                        .color(MUTED),
+                                        .color(th().muted),
                                 );
                             });
                         }
@@ -1073,19 +1109,41 @@ impl AirCastApp {
                                     "Arrêtez le partage puis relancez-le après avoir résolu le problème.",
                                 )
                                 .size(11.5)
-                                .color(MUTED),
+                                .color(th().muted),
                             );
                         }
                         CaptureState::Stopped => {}
+                    }
+                    ui.add_space(8.0);
+                    let (audio_label, audio_color, audio_detail) = match &info.audio_status {
+                        AudioStatus::Disabled => ("Audio du système : désactivé", th().muted, None),
+                        AudioStatus::Starting => {
+                            ("Audio du système : démarrage…", th().warning, None)
+                        }
+                        AudioStatus::Active => ("Audio du système : partagé", th().success, None),
+                        AudioStatus::Unavailable(message) | AudioStatus::Error(message) => (
+                            "Audio du système : indisponible",
+                            th().warning,
+                            Some(message.clone()),
+                        ),
+                    };
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, audio_color);
+                        ui.label(RichText::new(audio_label).size(12.5).color(audio_color));
+                    });
+                    if let Some(detail) = audio_detail {
+                        ui.label(RichText::new(detail).size(11.0).color(th().muted));
                     }
                     ui.add_space(10.0);
                     if painted_button(
                         ui,
                         "Arrêter le partage",
                         Some(Icon::Stop),
-                        DANGER_BG,
-                        Stroke::new(1.0, DANGER_BORDER),
-                        Color32::from_rgb(255, 190, 190),
+                        th().danger_bg,
+                        Stroke::new(1.0, th().danger_border),
+                        th().danger_text,
                         Vec2::new(ui.available_width(), 42.0),
                         15.0,
                     )
@@ -1099,9 +1157,9 @@ impl AirCastApp {
                         ui,
                         "Démarrer le partage",
                         Some(Icon::Play),
-                        ACCENT,
+                        th().accent,
                         Stroke::NONE,
-                        Color32::WHITE,
+                        th().accent_text,
                         Vec2::new(ui.available_width(), 44.0),
                         15.0,
                     )
@@ -1114,7 +1172,7 @@ impl AirCastApp {
                         ui.label(
                             RichText::new("Prêt à diffuser — En attente de connexion…")
                                 .size(11.5)
-                                .color(MUTED),
+                                .color(th().muted),
                         );
                     });
                     if let Some(error) = &self.host_error {
@@ -1185,9 +1243,9 @@ impl AirCastApp {
                         ui,
                         "Actualiser",
                         Some(Icon::Refresh),
-                        CARD_SOFT,
-                        Stroke::new(1.0, BORDER),
-                        TEXT,
+                        th().card_soft,
+                        Stroke::new(1.0, th().border),
+                        th().text,
                         Vec2::new(ui.available_width(), 30.0),
                         12.5,
                     )
@@ -1197,7 +1255,7 @@ impl AirCastApp {
                     }
                     if let Some(error) = &self.window_error {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(error).size(12.0).color(DANGER));
+                        ui.label(RichText::new(error).size(12.0).color(th().danger));
                     } else if self.windows.is_empty() {
                         ui.add_space(4.0);
                         ui.label(
@@ -1205,7 +1263,7 @@ impl AirCastApp {
                                 "Aucune fenêtre partageable détectée. Sous Linux Wayland, la capture de fenêtres dépend du compositeur (KDE Plasma la prend en charge).",
                             )
                             .size(11.5)
-                            .color(MUTED),
+                            .color(th().muted),
                         );
                     }
                 } else {
@@ -1245,9 +1303,9 @@ impl AirCastApp {
                         ui,
                         "Actualiser",
                         Some(Icon::Refresh),
-                        CARD_SOFT,
-                        Stroke::new(1.0, BORDER),
-                        TEXT,
+                        th().card_soft,
+                        Stroke::new(1.0, th().border),
+                        th().text,
                         Vec2::new(ui.available_width(), 30.0),
                         12.5,
                     )
@@ -1257,7 +1315,7 @@ impl AirCastApp {
                     }
                     if let Some(error) = &self.monitor_error {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(error).size(12.0).color(DANGER));
+                        ui.label(RichText::new(error).size(12.0).color(th().danger));
                     }
                 }
 
@@ -1291,8 +1349,21 @@ impl AirCastApp {
                     "Afficher le curseur de la souris",
                 );
                 ui.add_space(2.0);
+                painted_checkbox(
+                    ui,
+                    &mut self.share_audio,
+                    "Partager l'audio du système",
+                );
+                ui.label(
+                    RichText::new(
+                        "Envoie le son de votre PC aux spectateurs récents (AirCast PC 1.4+).",
+                    )
+                    .size(11.0)
+                    .color(th().muted),
+                );
+                ui.add_space(2.0);
                 ui.horizontal(|ui| {
-                    let port_label = ui.label(RichText::new("Port TCP").size(12.5).color(MUTED));
+                    let port_label = ui.label(RichText::new("Port TCP").size(12.5).color(th().muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add(
                             egui::DragValue::new(&mut self.port)
@@ -1309,7 +1380,7 @@ impl AirCastApp {
                     "Sous Linux Wayland, le système peut demander l'autorisation de partager l'écran ou la fenêtre au démarrage.",
                 )
                 .size(11.5)
-                .color(MUTED),
+                .color(th().muted),
             );
         });
     }
@@ -1338,8 +1409,8 @@ impl AirCastApp {
                     ui.add_space(8.0);
                     if self.discovered_hosts.is_empty() {
                         Frame::new()
-                            .fill(FIELD_BG)
-                            .stroke(Stroke::new(1.0, BORDER))
+                            .fill(th().field_bg)
+                            .stroke(Stroke::new(1.0, th().border))
                             .corner_radius(CornerRadius::same(9))
                             .inner_margin(Margin::symmetric(12, 12))
                             .show(ui, |ui| {
@@ -1350,14 +1421,14 @@ impl AirCastApp {
                                         ui.label(
                                             RichText::new("Recherche de PC en cours…")
                                                 .size(13.0)
-                                                .color(TEXT),
+                                                .color(th().text),
                                         );
                                         ui.label(
                                             RichText::new(
                                                 "Recherche automatique sur le réseau local…",
                                             )
                                             .size(11.5)
-                                            .color(MUTED),
+                                            .color(th().muted),
                                         );
                                     });
                                 });
@@ -1374,10 +1445,10 @@ impl AirCastApp {
                                     let address = host.address();
                                     let selected = self.address.trim() == address;
                                     Frame::new()
-                                        .fill(if selected { ACCENT_SOFT } else { FIELD_BG })
+                                        .fill(if selected { th().accent_soft } else { th().field_bg })
                                         .stroke(Stroke::new(
                                             1.0,
-                                            if selected { ACCENT } else { BORDER },
+                                            if selected { th().accent } else { th().border },
                                         ))
                                         .corner_radius(CornerRadius::same(9))
                                         .inner_margin(Margin::symmetric(12, 7))
@@ -1390,12 +1461,12 @@ impl AirCastApp {
                                                         RichText::new(&host.name)
                                                             .size(14.0)
                                                             .strong()
-                                                            .color(TEXT),
+                                                            .color(th().text),
                                                     );
                                                     ui.label(
                                                         RichText::new(&address)
                                                             .font(FontId::monospace(11.5))
-                                                            .color(MUTED),
+                                                            .color(th().muted),
                                                     );
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -1406,12 +1477,12 @@ impl AirCastApp {
                                                         ui.painter().circle_filled(
                                                             dot.center(),
                                                             3.0,
-                                                            SUCCESS,
+                                                            th().success,
                                                         );
                                                         ui.label(
                                                             RichText::new("Prêt à connecter")
                                                                 .size(11.5)
-                                                                .color(SUCCESS),
+                                                                .color(th().success),
                                                         );
                                                     });
                                                 });
@@ -1422,9 +1493,9 @@ impl AirCastApp {
                                                             ui,
                                                             "Rejoindre",
                                                             None,
-                                                            ACCENT,
+                                                            th().accent,
                                                             Stroke::NONE,
-                                                            Color32::WHITE,
+                                                            th().accent_text,
                                                             Vec2::new(88.0, 32.0),
                                                             13.0,
                                                         )
@@ -1534,7 +1605,7 @@ impl AirCastApp {
                             ui.label(
                                 RichText::new("Connexion au partageur…")
                                     .size(12.5)
-                                    .color(MUTED),
+                                    .color(th().muted),
                             );
                             if small_button(ui, "Annuler") {
                                 self.disconnect_viewer();
@@ -1545,7 +1616,7 @@ impl AirCastApp {
                     ui.label(
                         RichText::new("Le port 47800 est utilisé par défaut ; il peut être omis dans l'adresse.")
                             .size(11.5)
-                            .color(MUTED),
+                            .color(th().muted),
                     );
                 });
             });
@@ -1559,7 +1630,7 @@ impl AirCastApp {
         };
 
         ui.horizontal(|ui| {
-            status_pill(ui, "En direct", SUCCESS);
+            status_pill(ui, "En direct", th().success);
             if !server_name.is_empty() {
                 ui.label(
                     RichText::new(format!("depuis {server_name}"))
@@ -1571,14 +1642,25 @@ impl AirCastApp {
                 ui.label(
                     RichText::new(format!("{width}×{height}"))
                         .size(13.0)
-                        .color(MUTED),
+                        .color(th().muted),
                 );
             }
             ui.label(
                 RichText::new(format!("{:.1} i/s · {:.0} kb/s", self.rx_fps, self.rx_kbps))
                     .size(13.0)
-                    .color(MUTED),
+                    .color(th().muted),
             );
+            if self.rx_audio_packets > 0 {
+                ui.label(RichText::new("Audio actif").size(12.5).color(th().success));
+            }
+            if let Some(error) = &self.rx_audio_error {
+                ui.label(
+                    RichText::new("Audio indisponible")
+                        .size(12.5)
+                        .color(th().warning),
+                )
+                .on_hover_text(error);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if danger_button_small(ui, "Déconnecter") {
                     self.disconnect_viewer();
@@ -1607,7 +1689,7 @@ impl AirCastApp {
                 egui::Align2::CENTER_CENTER,
                 "En attente de l'image…",
                 FontId::proportional(16.0),
-                MUTED,
+                th().muted,
             );
         }
         if response.double_clicked() {
@@ -1628,12 +1710,49 @@ impl AirCastApp {
         );
 
         card(ui, |ui| {
+            card_title(ui, "Thème de l'interface");
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Choisissez la palette de couleurs de l'application.")
+                    .size(11.5)
+                    .color(th().muted),
+            );
+            ui.add_space(8.0);
+            let gap = 8.0;
+            let width = ((ui.available_width() - gap) / 2.0).max(160.0);
+            for pair in theme::THEMES.chunks(2) {
+                ui.horizontal(|ui| {
+                    for item in pair {
+                        let selected = self.theme_id == item.id;
+                        if theme_option(ui, *item, selected, width) {
+                            self.apply_theme(*item);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+
+        ui.add_space(9.0);
+        card(ui, |ui| {
             card_title(ui, "Options de l'application");
             ui.add_space(5.0);
             painted_checkbox(
                 ui,
                 &mut self.show_cursor,
                 "Afficher le curseur de la souris lors du partage",
+            );
+            painted_checkbox(
+                ui,
+                &mut self.share_audio,
+                "Partager l'audio du système lors du partage",
+            );
+            ui.label(
+                RichText::new(
+                    "Le son est transmis aux spectateurs équipés d'AirCast PC 1.4 ou plus récent.",
+                )
+                .size(11.0)
+                .color(th().muted),
             );
             let mut autostart = self.autostart_enabled;
             if painted_checkbox(
@@ -1670,7 +1789,7 @@ impl AirCastApp {
                 RichText::new("Raccourcis clavier")
                     .size(13.0)
                     .strong()
-                    .color(TEXT),
+                    .color(th().text),
             );
             ui.add_space(1.0);
             shortcut_row(ui, "Démarrer / Arrêter le partage", "Ctrl + Maj + S");
@@ -1686,33 +1805,37 @@ impl AirCastApp {
                 ui.label(
                     RichText::new("Version installée : ")
                         .size(13.0)
-                        .color(MUTED),
+                        .color(th().muted),
                 );
                 ui.label(
                     RichText::new(format!("v{}", update::CURRENT_VERSION))
                         .size(13.0)
                         .strong()
-                        .color(TEXT),
+                        .color(th().text),
                 );
                 match &self.update_state {
                     UpdateState::UpToDate { .. } => {
-                        ui.label(RichText::new("(à jour)").size(12.5).color(SUCCESS));
+                        ui.label(RichText::new("(à jour)").size(12.5).color(th().success));
                     }
                     UpdateState::Available(release) => {
                         ui.label(
                             RichText::new(format!("(version {} disponible)", release.version))
                                 .size(12.5)
-                                .color(WARNING),
+                                .color(th().warning),
                         );
                     }
                     UpdateState::Checking => {
-                        ui.label(RichText::new("(vérification…)").size(12.5).color(MUTED));
+                        ui.label(
+                            RichText::new("(vérification…)")
+                                .size(12.5)
+                                .color(th().muted),
+                        );
                     }
                     UpdateState::Failed { .. } => {
                         ui.label(
                             RichText::new("(vérification impossible)")
                                 .size(12.5)
-                                .color(DANGER),
+                                .color(th().danger),
                         );
                     }
                     _ => {}
@@ -1720,7 +1843,7 @@ impl AirCastApp {
             });
             if let UpdateState::Failed { message } = &self.update_state {
                 ui.add_space(4.0);
-                ui.label(RichText::new(message).size(11.5).color(DANGER));
+                ui.label(RichText::new(message).size(11.5).color(th().danger));
             }
             ui.add_space(5.0);
             let update_available = matches!(self.update_state, UpdateState::Available(_));
@@ -1734,16 +1857,20 @@ impl AirCastApp {
                 ui,
                 &button_label,
                 Some(Icon::Download),
-                if update_available { ACCENT } else { CARD_SOFT },
+                if update_available {
+                    th().accent
+                } else {
+                    th().card_soft
+                },
                 if update_available {
                     Stroke::NONE
                 } else {
-                    Stroke::new(1.0, BORDER)
+                    Stroke::new(1.0, th().border)
                 },
                 if update_available {
-                    Color32::WHITE
+                    th().accent_text
                 } else {
-                    TEXT
+                    th().text
                 },
                 Vec2::new(248.0, 34.0),
                 13.0,
@@ -1760,7 +1887,7 @@ impl AirCastApp {
             if let Some(at) = self.update_checked_at {
                 info.push_str(&format!(" · Vérifié {}", elapsed_label(at.elapsed())));
             }
-            ui.label(RichText::new(info).size(11.5).color(MUTED));
+            ui.label(RichText::new(info).size(11.5).color(th().muted));
         });
 
         ui.add_space(8.0);
@@ -1769,9 +1896,9 @@ impl AirCastApp {
                 ui,
                 "Réinitialiser par défaut",
                 None,
-                CARD_SOFT,
-                Stroke::new(1.0, BORDER),
-                TEXT,
+                th().card_soft,
+                Stroke::new(1.0, th().border),
+                th().text,
                 Vec2::new(196.0, 38.0),
                 13.0,
             )
@@ -1784,9 +1911,9 @@ impl AirCastApp {
                     ui,
                     "Enregistrer",
                     Some(Icon::Check),
-                    ACCENT,
+                    th().accent,
                     Stroke::NONE,
-                    Color32::WHITE,
+                    th().accent_text,
                     Vec2::new(134.0, 38.0),
                     13.5,
                 )
@@ -1798,7 +1925,7 @@ impl AirCastApp {
                     .settings_saved_at
                     .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
                 {
-                    ui.label(RichText::new("Enregistré").size(12.5).color(SUCCESS));
+                    ui.label(RichText::new("Enregistré").size(12.5).color(th().success));
                 }
             });
         });
@@ -1827,7 +1954,7 @@ impl AirCastApp {
                         egui::Align2::CENTER_CENTER,
                         "En attente de l'image…",
                         FontId::proportional(18.0),
-                        MUTED,
+                        th().muted,
                     );
                 }
 
@@ -1842,7 +1969,7 @@ impl AirCastApp {
                         .color(Color32::WHITE),
                 )
                 .fill(Color32::from_rgba_unmultiplied(20, 26, 42, 210))
-                .stroke(Stroke::new(1.0, BORDER))
+                .stroke(Stroke::new(1.0, th().border))
                 .corner_radius(CornerRadius::same(9));
                 if ui.put(button_rect, button).clicked() {
                     let ctx = self.ctx_handle.clone();
@@ -1854,12 +1981,17 @@ impl AirCastApp {
                     Vec2::new(250.0, 26.0),
                 );
                 let stats_text = format!(
-                    "{:.1} i/s · {:.0} kb/s{}",
+                    "{:.1} i/s · {:.0} kb/s{}{}",
                     self.rx_fps,
                     self.rx_kbps,
                     self.rx_last_res
                         .map(|(w, h)| format!(" · {w}×{h}"))
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    if self.rx_audio_packets > 0 {
+                        " · Audio"
+                    } else {
+                        ""
+                    }
                 );
                 painter.text(
                     stats_rect.left_center(),
@@ -1950,7 +2082,7 @@ impl eframe::App for AirCastApp {
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
-                        .fill(BG)
+                        .fill(th().bg)
                         .inner_margin(Margin::symmetric(20, 14)),
                 )
                 .show(ui, |ui| {
@@ -1998,39 +2130,52 @@ impl eframe::App for AirCastApp {
 }
 
 fn setup_style(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG;
-    visuals.window_fill = CARD;
-    visuals.extreme_bg_color = FIELD_BG;
-    visuals.faint_bg_color = CARD_SOFT;
-    visuals.override_text_color = Some(TEXT);
+    let palette = th();
+    let mut visuals = if palette.light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.panel_fill = palette.bg;
+    visuals.window_fill = palette.card;
+    visuals.extreme_bg_color = palette.field_bg;
+    visuals.faint_bg_color = palette.card_soft;
+    visuals.override_text_color = Some(palette.text);
     visuals.window_corner_radius = CornerRadius::same(14);
-    visuals.window_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.bg_fill = CARD;
-    visuals.widgets.noninteractive.weak_bg_fill = CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.window_stroke = Stroke::new(1.0, palette.border);
+    visuals.hyperlink_color = palette.accent;
+    visuals.warn_fg_color = palette.warning;
+    visuals.error_fg_color = palette.danger;
+    visuals.widgets.noninteractive.bg_fill = palette.card;
+    visuals.widgets.noninteractive.weak_bg_fill = palette.card;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.inactive.bg_fill = CARD_SOFT;
-    visuals.widgets.inactive.weak_bg_fill = CARD_SOFT;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.bg_fill = palette.card_soft;
+    visuals.widgets.inactive.weak_bg_fill = palette.card_soft;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
-    visuals.widgets.hovered.bg_fill = SELECTED_BG;
-    visuals.widgets.hovered.weak_bg_fill = SELECTED_BG;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.bg_fill = palette.selected_bg;
+    visuals.widgets.hovered.weak_bg_fill = palette.selected_bg;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
-    visuals.widgets.active.bg_fill = ACCENT;
-    visuals.widgets.active.weak_bg_fill = ACCENT;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.bg_fill = palette.accent;
+    visuals.widgets.active.weak_bg_fill = palette.accent;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.accent_text);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
-    visuals.widgets.open.bg_fill = CARD_SOFT;
-    visuals.widgets.open.weak_bg_fill = CARD_SOFT;
-    visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    ctx.set_theme(egui::ThemePreference::Dark);
+    visuals.widgets.open.bg_fill = palette.card_soft;
+    visuals.widgets.open.weak_bg_fill = palette.card_soft;
+    visuals.selection.bg_fill = palette.accent;
+    visuals.selection.stroke = Stroke::new(1.0, palette.accent_text);
+    if palette.light {
+        ctx.set_theme(egui::ThemePreference::Light);
+    } else {
+        ctx.set_theme(egui::ThemePreference::Dark);
+    }
+    ctx.set_visuals_of(egui::Theme::Light, visuals.clone());
     ctx.set_visuals_of(egui::Theme::Dark, visuals);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = Vec2::new(8.0, 5.0);
@@ -2038,6 +2183,82 @@ fn setup_style(ctx: &egui::Context) {
         style.spacing.interact_size.y = 28.0;
         style.spacing.scroll.bar_width = 6.0;
     });
+}
+
+fn theme_option(ui: &mut egui::Ui, item: Theme, selected: bool, width: f32) -> bool {
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 44.0), sense);
+    let hovered = enabled && response.hovered();
+    let painter = ui.painter();
+    let fill = if selected {
+        th().selected_bg
+    } else if hovered {
+        th().hover_bg
+    } else {
+        th().field_bg
+    };
+    painter.rect_filled(rect, CornerRadius::same(9), fill);
+    let border = if selected {
+        Stroke::new(1.8, th().accent)
+    } else if hovered {
+        Stroke::new(1.0, th().border)
+    } else {
+        Stroke::new(1.0, th().border_soft)
+    };
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    for (index, color) in [item.bg, item.card, item.accent].into_iter().enumerate() {
+        let swatch = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 14.0 + index as f32 * 15.0, rect.top() + 15.0),
+            Vec2::splat(12.0),
+        );
+        painter.rect_filled(swatch, CornerRadius::same(3), color);
+        painter.rect_stroke(
+            swatch,
+            CornerRadius::same(3),
+            Stroke::new(1.0, th().border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let text_x = rect.left() + 59.0;
+    painter.text(
+        egui::pos2(text_x, rect.top() + 13.0),
+        egui::Align2::LEFT_CENTER,
+        item.name,
+        FontId::proportional(12.5),
+        th().text,
+    );
+    painter.text(
+        egui::pos2(text_x, rect.top() + 30.0),
+        egui::Align2::LEFT_CENTER,
+        item.subtitle,
+        FontId::proportional(10.5),
+        th().muted,
+    );
+    if selected {
+        draw_icon(
+            painter,
+            Icon::Check,
+            egui::pos2(rect.right() - 16.0, rect.center().y),
+            13.0,
+            th().accent,
+        );
+    }
+    let label = format!("{} — {}", item.name, item.subtitle);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, label.clone())
+    });
+    enabled && response.clicked()
 }
 
 fn max_width_label(max_width: u32) -> &'static str {
@@ -2086,7 +2307,7 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
         RichText::new(text)
             .size(11.0)
             .strong()
-            .color(MUTED)
+            .color(th().muted)
             .extra_letter_spacing(1.1),
     );
 }
@@ -2094,20 +2315,20 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
 fn page_heading(ui: &mut egui::Ui, kicker: &str, title: &str, subtitle: Option<&str>) {
     section_title(ui, kicker);
     ui.add_space(1.0);
-    ui.label(RichText::new(title).size(24.0).strong().color(TEXT));
+    ui.label(RichText::new(title).size(24.0).strong().color(th().text));
     if let Some(subtitle) = subtitle {
         ui.add_space(1.0);
-        ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
+        ui.label(RichText::new(subtitle).size(12.5).color(th().muted));
     }
     ui.add_space(10.0);
 }
 
 fn card_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(15.0).strong().color(TEXT));
+    ui.label(RichText::new(text).size(15.0).strong().color(th().text));
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.label(RichText::new(text).size(12.0).color(MUTED))
+    ui.label(RichText::new(text).size(12.0).color(th().muted))
 }
 
 fn slider_row(
@@ -2119,9 +2340,14 @@ fn slider_row(
 ) {
     let label_response = ui
         .horizontal(|ui| {
-            let response = ui.label(RichText::new(label).size(12.0).color(MUTED));
+            let response = ui.label(RichText::new(label).size(12.0).color(th().muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(value_label).size(12.0).strong().color(TEXT));
+                ui.label(
+                    RichText::new(value_label)
+                        .size(12.0)
+                        .strong()
+                        .color(th().text),
+                );
             });
             response
         })
@@ -2137,8 +2363,8 @@ fn slider_row(
 
 fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER_SOFT))
+        .fill(th().card)
+        .stroke(Stroke::new(1.0, th().border_soft))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(15))
         .show(ui, |ui| {
@@ -2173,34 +2399,30 @@ fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
 
 fn error_banner(ui: &mut egui::Ui, message: &str) {
     Frame::new()
-        .fill(DANGER_BG)
-        .stroke(Stroke::new(1.0, DANGER_BORDER))
+        .fill(th().danger_bg)
+        .stroke(Stroke::new(1.0, th().danger_border))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(message)
-                    .size(12.5)
-                    .color(Color32::from_rgb(255, 176, 176)),
-            );
+            ui.label(RichText::new(message).size(12.5).color(th().danger_text));
         });
 }
 
 fn shortcut_row(ui: &mut egui::Ui, label: &str, keys: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.5).color(MUTED));
+        ui.label(RichText::new(label).size(12.5).color(th().muted));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             Frame::new()
-                .fill(FIELD_BG)
-                .stroke(Stroke::new(1.0, BORDER))
+                .fill(th().field_bg)
+                .stroke(Stroke::new(1.0, th().border))
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(keys)
                             .font(FontId::monospace(11.0))
-                            .color(TEXT),
+                            .color(th().text),
                     );
                 });
         });
@@ -2267,21 +2489,21 @@ fn painted_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui:
     if *checked {
         let color = if enabled {
             if hovered {
-                lighten(ACCENT)
+                lighten(th().accent)
             } else {
-                ACCENT
+                th().accent
             }
         } else {
-            dim(ACCENT)
+            dim(th().accent)
         };
         painter.rect_filled(box_rect, CornerRadius::same(4), color);
         let center = box_rect.center();
         let stroke = Stroke::new(
             1.8,
             if enabled {
-                Color32::WHITE
+                th().accent_text
             } else {
-                dim(Color32::WHITE)
+                dim(th().accent_text)
             },
         );
         painter.add(egui::Shape::line(
@@ -2293,29 +2515,29 @@ fn painted_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui:
             stroke,
         ));
     } else {
-        painter.rect_filled(box_rect, CornerRadius::same(4), FIELD_BG);
+        painter.rect_filled(box_rect, CornerRadius::same(4), th().field_bg);
         painter.rect_stroke(
             box_rect,
             CornerRadius::same(4),
             Stroke::new(
                 1.0,
                 if !enabled {
-                    dim(BORDER)
+                    dim(th().border)
                 } else if hovered {
-                    ACCENT
+                    th().accent
                 } else {
-                    BORDER
+                    th().border
                 },
             ),
             egui::StrokeKind::Inside,
         );
     }
     let text_color = if !enabled {
-        dim(TEXT)
+        dim(th().text)
     } else if hovered {
-        Color32::WHITE
+        th().text
     } else {
-        TEXT
+        th().text
     };
     painter.text(
         egui::pos2(rect.left() + 26.0, rect.center().y),
@@ -2358,7 +2580,7 @@ fn painted_button(
         darken(fill)
     } else if hovered {
         if fill.a() == 0 {
-            CARD_SOFT
+            th().card_soft
         } else {
             lighten(fill)
         }
@@ -2409,17 +2631,24 @@ fn painted_icon_button(ui: &mut egui::Ui, icon: Icon, size: f32, tooltip: &str) 
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
     let painter = ui.painter();
     if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::same(8), CARD_SOFT);
+        painter.rect_filled(rect, CornerRadius::same(8), th().card_soft);
     } else {
-        painter.rect_filled(rect, CornerRadius::same(8), FIELD_BG);
+        painter.rect_filled(rect, CornerRadius::same(8), th().field_bg);
     }
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, if response.hovered() { ACCENT } else { BORDER }),
+        Stroke::new(
+            1.0,
+            if response.hovered() {
+                th().accent
+            } else {
+                th().border
+            },
+        ),
         egui::StrokeKind::Inside,
     );
-    draw_icon(painter, icon, rect.center(), 15.0, TEXT);
+    draw_icon(painter, icon, rect.center(), 15.0, th().text);
     response.on_hover_text(tooltip).clicked()
 }
 
@@ -2430,9 +2659,9 @@ fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
             ui,
             label,
             None,
-            ACCENT,
+            th().accent,
             Stroke::NONE,
-            Color32::WHITE,
+            th().accent_text,
             Vec2::new(width, 42.0),
             15.0,
         )
@@ -2446,9 +2675,9 @@ fn danger_button_small(ui: &mut egui::Ui, label: &str) -> bool {
         ui,
         label,
         None,
-        DANGER_BG,
-        Stroke::new(1.0, DANGER_BORDER),
-        Color32::from_rgb(255, 190, 190),
+        th().danger_bg,
+        Stroke::new(1.0, th().danger_border),
+        th().danger_text,
         Vec2::new(106.0, 32.0),
         12.5,
     )
@@ -2461,9 +2690,9 @@ fn secondary_button(ui: &mut egui::Ui, label: &str) -> bool {
         ui,
         label,
         None,
-        CARD_SOFT,
-        Stroke::new(1.0, BORDER),
-        TEXT,
+        th().card_soft,
+        Stroke::new(1.0, th().border),
+        th().text,
         Vec2::new(width, 32.0),
         12.5,
     )
@@ -2471,16 +2700,16 @@ fn secondary_button(ui: &mut egui::Ui, label: &str) -> bool {
 }
 
 fn painted_button_width(ui: &egui::Ui, label: &str) -> f32 {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), TEXT);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), FontId::proportional(12.5), th().text);
     (galley.size().x + 28.0).max(158.0)
 }
 
 fn small_button(ui: &mut egui::Ui, label: &str) -> bool {
-    let button = egui::Button::new(RichText::new(label).size(12.0).color(TEXT))
-        .fill(CARD_SOFT)
-        .stroke(Stroke::new(1.0, BORDER))
+    let button = egui::Button::new(RichText::new(label).size(12.0).color(th().text))
+        .fill(th().card_soft)
+        .stroke(Stroke::new(1.0, th().border))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 26.0));
     ui.add(button).clicked()
@@ -2488,12 +2717,12 @@ fn small_button(ui: &mut egui::Ui, label: &str) -> bool {
 
 /// Petit logo dessiné à la main : carré arrondi et symbole de diffusion.
 fn draw_logo(painter: &egui::Painter, rect: egui::Rect) {
-    painter.rect_filled(rect, CornerRadius::same(9), ACCENT);
+    painter.rect_filled(rect, CornerRadius::same(9), th().accent);
     let origin = egui::pos2(
         rect.left() + rect.width() * 0.30,
         rect.bottom() - rect.height() * 0.25,
     );
-    painter.circle_filled(origin, rect.width() * 0.065, Color32::WHITE);
+    painter.circle_filled(origin, rect.width() * 0.065, th().accent_text);
     for (radius, width) in [(0.30, 2.4), (0.50, 1.9), (0.70, 1.4)] {
         let mut points = Vec::new();
         for step in 0..=14 {
@@ -2505,7 +2734,15 @@ fn draw_logo(painter: &egui::Painter, rect: egui::Rect) {
         }
         painter.add(egui::Shape::line(
             points,
-            Stroke::new(width, Color32::from_white_alpha(235)),
+            Stroke::new(
+                width,
+                Color32::from_rgba_unmultiplied(
+                    th().accent_text.r(),
+                    th().accent_text.g(),
+                    th().accent_text.b(),
+                    235,
+                ),
+            ),
         ));
     }
 }
@@ -2724,6 +2961,7 @@ mod tests {
         {
             let app = harness.state_mut();
             app.show_cursor = true;
+            app.share_audio = true;
             app.fps = 30;
             app.quality = 70;
             app.max_width = 1280;
@@ -2817,8 +3055,8 @@ mod tests {
             app.texture_size = [0, 0];
             app.show_update_dialog = true;
             app.update_state = UpdateState::Available(ReleaseInfo {
-                version: "1.4.0".to_string(),
-                notes: "• Nouvelle interface à trois onglets (Partager, Regarder, Réglages).\n• Démarrage automatique et raccourcis clavier.\n• Mises à jour et réglages persistants.".to_string(),
+                version: "1.5.0".to_string(),
+                notes: "• Corrections de bugs et améliorations de stabilité.\n• Optimisation de la latence audio et vidéo.\n• Nouvelles traductions de l'interface.".to_string(),
                 html_url: update::RELEASES_URL.to_string(),
                 assets: Vec::new(),
             });
@@ -2828,6 +3066,20 @@ mod tests {
             .render()
             .unwrap()
             .save(out_dir.join("06-mise-a-jour.png"))
+            .unwrap();
+
+        {
+            let app = harness.state_mut();
+            app.show_update_dialog = false;
+            app.tab = Tab::Share;
+            app.share_audio = true;
+            app.apply_theme(theme::by_id("crisp"));
+        }
+        harness.run();
+        harness
+            .render()
+            .unwrap()
+            .save(out_dir.join("07-theme-clair.png"))
             .unwrap();
     }
 }

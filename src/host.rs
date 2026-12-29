@@ -1,12 +1,15 @@
 //! Serveur de partage : écoute TCP, authentifie les spectateurs et leur
 //! envoie la dernière image encodée.
 
+use crate::audio::{self, AudioCaptureHandle, AudioStatus};
 use crate::capture::{self, CaptureConfig, CaptureStatus};
 use crate::discovery;
 use crate::protocol::{
-    self, codes_equal, write_frame, write_server_hello, FrameHeader, PORT_RANGE,
-    PROTOCOL_VERSION_ACK, STATUS_BAD_CODE, STATUS_OK,
+    self, codes_equal, write_audio_packet, write_frame, write_server_hello, FrameHeader,
+    AUDIO_HEADER_LEN, PORT_RANGE, PROTOCOL_VERSION_ACK, PROTOCOL_VERSION_AUDIO, STATUS_BAD_CODE,
+    STATUS_OK,
 };
+use std::collections::VecDeque;
 use std::io::{BufReader, BufWriter, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +23,13 @@ pub struct HostConfig {
     pub code: u32,
     pub device_name: String,
     pub capture: CaptureConfig,
+    /// Partager l'audio du système avec les spectateurs du protocole v3.
+    pub share_audio: bool,
 }
+
+/// Nombre maximal de paquets audio conservés pour les spectateurs
+/// (environ 2 secondes). Au-delà, les plus anciens sont abandonnés.
+const MAX_AUDIO_QUEUE: usize = 100;
 
 #[derive(Debug, Clone)]
 pub struct StreamFrame {
@@ -33,6 +42,8 @@ pub struct StreamFrame {
 struct Shared {
     latest: Option<Arc<StreamFrame>>,
     viewers: u32,
+    audio: VecDeque<(u64, Arc<Vec<u8>>)>,
+    next_audio_seq: u64,
 }
 
 struct Hub {
@@ -40,12 +51,29 @@ struct Hub {
     changed: Condvar,
     bytes_sent: AtomicU64,
     frames_sent: AtomicU64,
+    audio_bytes_sent: AtomicU64,
+    audio_packets_sent: AtomicU64,
 }
 
 impl Hub {
     fn publish(&self, frame: Arc<StreamFrame>) {
         let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.latest = Some(frame);
+        drop(guard);
+        self.changed.notify_all();
+    }
+
+    fn publish_audio(&self, pcm: Vec<u8>) {
+        if pcm.is_empty() {
+            return;
+        }
+        let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        guard.next_audio_seq = guard.next_audio_seq.wrapping_add(1);
+        let seq = guard.next_audio_seq;
+        if guard.audio.len() >= MAX_AUDIO_QUEUE {
+            guard.audio.pop_front();
+        }
+        guard.audio.push_back((seq, Arc::new(pcm)));
         drop(guard);
         self.changed.notify_all();
     }
@@ -77,6 +105,7 @@ pub struct HostHandle {
     stop: Arc<AtomicBool>,
     capture_status: Arc<Mutex<CaptureStatus>>,
     capture_thread: Option<JoinHandle<()>>,
+    audio_capture: Option<AudioCaptureHandle>,
     listener_thread: Option<JoinHandle<()>>,
     discovery_thread: Option<JoinHandle<()>>,
 }
@@ -113,11 +142,31 @@ impl HostHandle {
         self.hub.bytes_sent.load(Ordering::Relaxed)
     }
 
+    pub fn audio_status(&self) -> AudioStatus {
+        self.audio_capture
+            .as_ref()
+            .map(AudioCaptureHandle::status)
+            .unwrap_or(AudioStatus::Disabled)
+    }
+
+    #[cfg(test)]
+    pub fn audio_packets_sent(&self) -> u64 {
+        self.hub.audio_packets_sent.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn audio_bytes_sent(&self) -> u64 {
+        self.hub.audio_bytes_sent.load(Ordering::Relaxed)
+    }
+
     /// Arrête le partage et libère le port. Bloque au plus quelques centaines
     /// de millisecondes.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.hub.changed.notify_all();
+        if let Some(mut audio) = self.audio_capture.take() {
+            audio.stop();
+        }
         if let Some(handle) = self.discovery_thread.take() {
             let _ = handle.join();
         }
@@ -179,13 +228,18 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
         shared: Mutex::new(Shared {
             latest: None,
             viewers: 0,
+            audio: VecDeque::new(),
+            next_audio_seq: 0,
         }),
         changed: Condvar::new(),
         bytes_sent: AtomicU64::new(0),
         frames_sent: AtomicU64::new(0),
+        audio_bytes_sent: AtomicU64::new(0),
+        audio_packets_sent: AtomicU64::new(0),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let capture_status = Arc::new(Mutex::new(CaptureStatus::default()));
+    let share_audio = config.share_audio;
 
     let capture_thread = if with_capture {
         let hub_for_capture = hub.clone();
@@ -202,6 +256,15 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
                 }));
             },
         ))
+    } else {
+        None
+    };
+
+    let audio_capture = if with_capture && share_audio {
+        let hub_for_audio = hub.clone();
+        Some(audio::spawn_capture(move |packet| {
+            hub_for_audio.publish_audio(packet);
+        }))
     } else {
         None
     };
@@ -246,6 +309,7 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
         stop,
         capture_status,
         capture_thread,
+        audio_capture,
         listener_thread: Some(listener_thread),
         discovery_thread,
     })
@@ -259,15 +323,15 @@ fn handle_client(
     stop: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nodelay(true);
-    let _ = serve_client(stream, code, device_name, &hub, &stop);
+    let _ = serve_client(stream, code, device_name, hub, stop);
 }
 
 fn serve_client(
     stream: TcpStream,
     code: u32,
     device_name: &str,
-    hub: &Hub,
-    stop: &AtomicBool,
+    hub: Arc<Hub>,
+    stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
     // Les délais sont posés explicitement sur chaque descripteur : sous
     // Windows, un clone de socket peut ne pas hériter des délais de l'original.
@@ -286,16 +350,22 @@ fn serve_client(
     }
     write_server_hello(&mut writer, STATUS_OK, device_name)?;
 
-    let _viewer = ViewerGuard::new(hub);
-    if version >= PROTOCOL_VERSION_ACK {
+    let _viewer = ViewerGuard::new(&hub);
+    if version >= PROTOCOL_VERSION_AUDIO {
+        // Version 3 : accusés de réception et paquets audio entrelacés.
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(200)))?;
+        serve_client_v3(reader, writer, hub.clone(), stop)
+    } else if version >= PROTOCOL_VERSION_ACK {
         // Version 2 : lecture des accusés de réception avec un délai court
         // pour pouvoir s'arrêter proprement.
         reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(200)))?;
-        serve_client_acked(&mut reader, &mut writer, hub, stop)
+        serve_client_acked(&mut reader, &mut writer, &hub, &stop)
     } else {
-        serve_client_continuous(&mut writer, hub, stop)
+        serve_client_continuous(&mut writer, &hub, &stop)
     }
 }
 
@@ -428,12 +498,146 @@ fn serve_client_acked(
     }
 }
 
+/// Protocole v3 : comme la version 2 (une seule trame vidéo en vol, saut des
+/// images intermédiaires), avec en plus les paquets audio PCM intercalés
+/// pendant l'attente de l'accusé de réception vidéo.
+fn serve_client_v3(
+    mut reader: BufReader<TcpStream>,
+    mut writer: BufWriter<TcpStream>,
+    hub: Arc<Hub>,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    const ACK_TIMEOUT: Duration = Duration::from_secs(10);
+    let ack_seq = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let ack_reader = ack_seq.clone();
+    let done_reader = done.clone();
+    let hub_reader = hub.clone();
+    let stop_reader = stop.clone();
+    let reader_thread = thread::Builder::new()
+        .name("aircast-client-ack".to_string())
+        .spawn(move || {
+            let mut ack_buf = [0u8; protocol::ACK_LEN];
+            let mut filled = 0usize;
+            loop {
+                if stop_reader.load(Ordering::Relaxed) || done_reader.load(Ordering::Relaxed) {
+                    break;
+                }
+                match reader.read(&mut ack_buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        filled += read;
+                        if filled == ack_buf.len() {
+                            let seq = u64::from_be_bytes(ack_buf);
+                            ack_reader.store(seq, Ordering::Relaxed);
+                            filled = 0;
+                            hub_reader.changed.notify_all();
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+            done_reader.store(true, Ordering::SeqCst);
+            hub_reader.changed.notify_all();
+        })?;
+
+    let result = (|| -> std::io::Result<()> {
+        let mut last_video_seq: u64 = 0;
+        let mut last_audio_seq: u64 = 0;
+        let mut frame_in_flight: Option<(u64, Instant)> = None;
+        loop {
+            if stop.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let ack = ack_seq.load(Ordering::Relaxed);
+            if let Some((seq, since)) = frame_in_flight {
+                if ack >= seq {
+                    frame_in_flight = None;
+                } else if since.elapsed() > ACK_TIMEOUT {
+                    // Spectateur figé : on libère la connexion.
+                    return Ok(());
+                }
+            }
+            let (audio_batch, next_frame) = {
+                let guard = hub.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let audio_batch: Vec<(u64, Arc<Vec<u8>>)> = guard
+                    .audio
+                    .iter()
+                    .filter(|(seq, _)| *seq > last_audio_seq)
+                    .map(|(seq, payload)| (*seq, payload.clone()))
+                    .collect();
+                let next_frame = if frame_in_flight.is_none() {
+                    guard.latest.as_ref().and_then(|frame| {
+                        if frame.seq > last_video_seq {
+                            Some(frame.clone())
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                (audio_batch, next_frame)
+            };
+            let mut wrote = false;
+            for (seq, payload) in audio_batch {
+                write_audio_packet(&mut writer, seq, &payload)?;
+                last_audio_seq = seq;
+                hub.audio_packets_sent.fetch_add(1, Ordering::Relaxed);
+                hub.audio_bytes_sent
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                hub.bytes_sent.fetch_add(
+                    payload.len() as u64 + AUDIO_HEADER_LEN as u64,
+                    Ordering::Relaxed,
+                );
+                wrote = true;
+            }
+            if let Some(frame) = next_frame {
+                if frame.seq > last_video_seq {
+                    last_video_seq = frame.seq;
+                    if frame_is_valid(&frame) {
+                        let header = FrameHeader {
+                            width: frame.width,
+                            height: frame.height,
+                            seq: frame.seq,
+                            payload_len: frame.jpeg.len() as u32,
+                        };
+                        write_frame(&mut writer, header, &frame.jpeg)?;
+                        hub.frames_sent.fetch_add(1, Ordering::Relaxed);
+                        hub.bytes_sent
+                            .fetch_add(frame.jpeg.len() as u64, Ordering::Relaxed);
+                        frame_in_flight = Some((frame.seq, Instant::now()));
+                        wrote = true;
+                    }
+                }
+            }
+            if !wrote {
+                let guard = hub.shared.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = hub
+                    .changed
+                    .wait_timeout(guard, Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    })();
+    done.store(true, Ordering::SeqCst);
+    hub.changed.notify_all();
+    let _ = reader_thread.join();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
-        read_frame_header, read_frame_payload, read_server_hello, write_ack, write_client_hello,
-        write_client_hello_version, PROTOCOL_VERSION_ACK,
+        read_audio_payload, read_frame_header, read_frame_payload, read_packet_header,
+        read_server_hello, write_ack, write_client_hello, write_client_hello_version, PacketHeader,
+        AUDIO_PACKET_BYTES, PROTOCOL_VERSION_ACK, PROTOCOL_VERSION_AUDIO,
     };
 
     fn test_config(code: u32) -> HostConfig {
@@ -449,6 +653,7 @@ mod tests {
                 max_width: 640,
                 show_cursor: false,
             },
+            share_audio: false,
         }
     }
 
@@ -589,6 +794,108 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(host.frames_sent(), 2);
+        host.stop();
+    }
+
+    #[test]
+    fn host_v3_interleaves_audio_packets_while_waiting_for_ack() {
+        let mut host = start_host_inner(test_config(333_333), false).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_version(&mut writer, PROTOCOL_VERSION_AUDIO, 333_333).unwrap();
+        let mut reader = BufReader::new(stream);
+        let (status, _name) = read_server_hello(&mut reader).unwrap();
+        assert_eq!(status, STATUS_OK);
+        wait_for_viewers(&host, 1);
+
+        let jpeg1 = vec![0xFF, 0xD8, 1, 0xFF, 0xD9];
+        host.hub.publish(Arc::new(StreamFrame {
+            width: 320,
+            height: 180,
+            seq: 1,
+            jpeg: Arc::new(jpeg1.clone()),
+        }));
+        let PacketHeader::Video(video) = read_packet_header(&mut reader).unwrap() else {
+            panic!("trame vidéo attendue");
+        };
+        assert_eq!(video.seq, 1);
+        assert_eq!(
+            read_frame_payload(&mut reader, video.payload_len as usize).unwrap(),
+            jpeg1
+        );
+
+        // Sans accusé de réception vidéo, l'audio continue d'être envoyé.
+        let pcm = vec![0x5Au8; AUDIO_PACKET_BYTES];
+        host.hub.publish_audio(pcm.clone());
+        let PacketHeader::Audio(audio) = read_packet_header(&mut reader).unwrap() else {
+            panic!("paquet audio attendu pendant l'attente de l'accusé");
+        };
+        assert_eq!(audio.payload_len as usize, AUDIO_PACKET_BYTES);
+        assert_eq!(
+            read_audio_payload(&mut reader, audio.payload_len as usize).unwrap(),
+            pcm
+        );
+
+        // L'accusé débloque la trame suivante.
+        write_ack(&mut writer, 1).unwrap();
+        let jpeg2 = vec![0xFF, 0xD8, 2, 0xFF, 0xD9];
+        host.hub.publish(Arc::new(StreamFrame {
+            width: 640,
+            height: 360,
+            seq: 2,
+            jpeg: Arc::new(jpeg2.clone()),
+        }));
+        let PacketHeader::Video(video) = read_packet_header(&mut reader).unwrap() else {
+            panic!("seconde trame vidéo attendue");
+        };
+        assert_eq!(video.seq, 2);
+        assert_eq!(
+            read_frame_payload(&mut reader, video.payload_len as usize).unwrap(),
+            jpeg2
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && host.audio_packets_sent() < 1 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.audio_packets_sent(), 1);
+        assert_eq!(host.audio_bytes_sent(), AUDIO_PACKET_BYTES as u64);
+        host.stop();
+    }
+
+    #[test]
+    fn host_v2_viewer_never_receives_audio_packets() {
+        let mut host = start_host_inner(test_config(444_444), false).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_version(&mut writer, PROTOCOL_VERSION_ACK, 444_444).unwrap();
+        let mut reader = BufReader::new(stream);
+        let (status, _name) = read_server_hello(&mut reader).unwrap();
+        assert_eq!(status, STATUS_OK);
+        wait_for_viewers(&host, 1);
+
+        host.hub.publish_audio(vec![0x77u8; AUDIO_PACKET_BYTES]);
+        thread::sleep(Duration::from_millis(80));
+        let jpeg = vec![0xFF, 0xD8, 9, 0xFF, 0xD9];
+        host.hub.publish(Arc::new(StreamFrame {
+            width: 160,
+            height: 90,
+            seq: 1,
+            jpeg: Arc::new(jpeg.clone()),
+        }));
+        // Si un paquet audio était envoyé, read_frame_header échouerait sur le
+        // type de paquet (2 au lieu de 1).
+        let header = read_frame_header(&mut reader).unwrap();
+        assert_eq!(header.seq, 1);
+        assert_eq!(
+            read_frame_payload(&mut reader, header.payload_len as usize).unwrap(),
+            jpeg
+        );
         host.stop();
     }
 

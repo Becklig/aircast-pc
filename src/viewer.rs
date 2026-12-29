@@ -1,14 +1,15 @@
 //! Client spectateur : se connecte au partageur, s'authentifie, reçoit et
 //! décode les trames JPEG.
 
+use crate::audio::AudioPlayer;
 use crate::protocol::{
-    read_frame_header, read_frame_payload, read_server_hello, write_ack,
-    write_client_hello_version, DEFAULT_PORT, PROTOCOL_VERSION, PROTOCOL_VERSION_ACK,
-    STATUS_BAD_CODE, STATUS_OK,
+    read_audio_payload, read_frame_payload, read_packet_header, read_server_hello, write_ack,
+    write_client_hello_version, PacketHeader, DEFAULT_PORT, PROTOCOL_VERSION, PROTOCOL_VERSION_ACK,
+    PROTOCOL_VERSION_AUDIO, STATUS_BAD_CODE, STATUS_OK,
 };
 use std::io::{BufReader, BufWriter, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -42,6 +43,8 @@ pub struct ViewerHandle {
     /// est en retard, les images intermédiaires sont remplacées par la plus
     /// récente au lieu de s'accumuler et de créer un retard croissant.
     latest: Arc<Mutex<Option<ReceivedFrame>>>,
+    audio_packets: Arc<AtomicU64>,
+    audio_error: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -49,6 +52,19 @@ impl ViewerHandle {
     /// Récupère la dernière trame décodée, si une nouvelle est arrivée.
     pub fn take_frame(&self) -> Option<ReceivedFrame> {
         self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Nombre de paquets audio reçus depuis la connexion.
+    pub fn audio_packets(&self) -> u64 {
+        self.audio_packets.load(Ordering::Relaxed)
+    }
+
+    /// Dernière erreur de lecture audio, si la lecture est indisponible.
+    pub fn audio_error(&self) -> Option<String> {
+        self.audio_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Demande l'arrêt de la réception. Le thread se termine rapidement.
@@ -117,11 +133,15 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     let stream_slot: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
     let latest_slot: Arc<Mutex<Option<ReceivedFrame>>> = Arc::new(Mutex::new(None));
+    let audio_packets = Arc::new(AtomicU64::new(0));
+    let audio_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (sender, receiver) = mpsc::channel();
 
     let stop_thread = stop.clone();
     let stream_thread = stream_slot.clone();
     let latest_thread = latest_slot.clone();
+    let audio_packets_thread = audio_packets.clone();
+    let audio_error_thread = audio_error.clone();
     let thread = thread::Builder::new()
         .name("aircast-viewer".to_string())
         .spawn(move || {
@@ -131,6 +151,8 @@ where
                 &stop_thread,
                 &stream_thread,
                 &latest_thread,
+                &audio_packets_thread,
+                &audio_error_thread,
                 &wake,
                 &sender,
             );
@@ -148,6 +170,8 @@ where
         stream: stream_slot,
         events: receiver,
         latest: latest_slot,
+        audio_packets,
+        audio_error,
         thread: Some(thread),
     }
 }
@@ -169,16 +193,19 @@ fn run_viewer<W>(
     stop: &AtomicBool,
     stream_slot: &Mutex<Option<TcpStream>>,
     latest_slot: &Mutex<Option<ReceivedFrame>>,
+    audio_packets: &AtomicU64,
+    audio_error: &Mutex<Option<String>>,
     wake: &W,
     events: &Sender<ViewerEvent>,
 ) -> Result<(), String>
 where
     W: Fn(),
 {
-    // Un spectateur récent demande d'abord le protocole v2 (accusés de
-    // réception, pas d'accumulation de retard). Un hôte 1.1.0 refuse la
-    // version 2 en fermant la connexion : on réessaie alors en version 1.
-    let mut version = PROTOCOL_VERSION_ACK;
+    // Un spectateur récent demande d'abord le protocole v3 (accusés de
+    // réception et audio). Un hôte plus ancien refuse les versions qu'il ne
+    // connaît pas en fermant la connexion : on réessaie alors en version 2
+    // puis en version 1.
+    let mut version = PROTOCOL_VERSION_AUDIO;
     let (mut reader, mut writer, server_name) = loop {
         let stream = connect_first(&[address])?;
         if stop.load(Ordering::Relaxed) {
@@ -216,13 +243,19 @@ where
                 return Err("Le partageur a refusé la connexion.".to_string());
             }
             Err(error) => {
-                if version == PROTOCOL_VERSION_ACK
-                    && !stop.load(Ordering::Relaxed)
-                    && can_fallback_to_v1(&error)
-                {
-                    *stream_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    version = PROTOCOL_VERSION;
-                    continue;
+                let fallback = if version == PROTOCOL_VERSION_AUDIO {
+                    Some(PROTOCOL_VERSION_ACK)
+                } else if version == PROTOCOL_VERSION_ACK {
+                    Some(PROTOCOL_VERSION)
+                } else {
+                    None
+                };
+                if let Some(next_version) = fallback {
+                    if !stop.load(Ordering::Relaxed) && can_fallback_to_v1(&error) {
+                        *stream_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        version = next_version;
+                        continue;
+                    }
                 }
                 return Err(format!("Réponse du partageur invalide : {error}"));
             }
@@ -245,11 +278,12 @@ where
     let _ = events.send(ViewerEvent::Connected { server_name });
     wake();
 
+    let player = AudioPlayer::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let header = match read_frame_header(&mut reader) {
+        let header = match read_packet_header(&mut reader) {
             Ok(header) => header,
             Err(error) if is_disconnect(&error) => {
                 if !stop.load(Ordering::Relaxed) {
@@ -259,31 +293,56 @@ where
             }
             Err(error) => return Err(format!("Flux vidéo interrompu : {error}")),
         };
-        let payload = read_frame_payload(&mut reader, header.payload_len as usize)
-            .map_err(|e| format!("Flux vidéo interrompu : {e}"))?;
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let jpeg_len = payload.len();
-        let (rgb, width, height) =
-            decode_jpeg(&payload).map_err(|e| format!("Flux vidéo interrompu : {e}"))?;
-        *latest_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReceivedFrame {
-            width,
-            height,
-            jpeg_len,
-            rgb,
-        });
-        if version >= PROTOCOL_VERSION_ACK {
-            // Accusé envoyé après le décodage : l'hôte ne prépare la trame
-            // suivante qu'une fois celle-ci réellement prête à l'affichage.
-            if let Err(error) = write_ack(&mut writer, header.seq) {
+        match header {
+            PacketHeader::Video(header) => {
+                let payload = read_frame_payload(&mut reader, header.payload_len as usize)
+                    .map_err(|e| format!("Flux vidéo interrompu : {e}"))?;
                 if stop.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                return Err(format!("Flux vidéo interrompu : {error}"));
+                let jpeg_len = payload.len();
+                let (rgb, width, height) =
+                    decode_jpeg(&payload).map_err(|e| format!("Flux vidéo interrompu : {e}"))?;
+                *latest_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReceivedFrame {
+                    width,
+                    height,
+                    jpeg_len,
+                    rgb,
+                });
+                if version >= PROTOCOL_VERSION_ACK {
+                    // Accusé envoyé après le décodage : l'hôte ne prépare la trame
+                    // suivante qu'une fois celle-ci réellement prête à l'affichage.
+                    if let Err(error) = write_ack(&mut writer, header.seq) {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        return Err(format!("Flux vidéo interrompu : {error}"));
+                    }
+                }
+                wake();
+            }
+            PacketHeader::Audio(header) => {
+                if version < PROTOCOL_VERSION_AUDIO {
+                    return Err(
+                        "Flux vidéo interrompu : paquet audio inattendu en protocole ancien."
+                            .to_string(),
+                    );
+                }
+                let payload = read_audio_payload(&mut reader, header.payload_len as usize)
+                    .map_err(|e| format!("Flux audio interrompu : {e}"))?;
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                audio_packets.fetch_add(1, Ordering::Relaxed);
+                player.push(&payload);
+                if let Some(error) = player.error() {
+                    let mut slot = audio_error.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_deref() != Some(error.as_str()) {
+                        *slot = Some(error);
+                    }
+                }
             }
         }
-        wake();
     }
 }
 
@@ -471,29 +530,42 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let jpeg = sample_jpeg(20, 12);
         let server = thread::spawn(move || {
+            use std::io::Read;
+            // Hôte v2 (sans audio) : il refuse la version 3.
             let (mut first, _) = listener.accept().unwrap();
             first
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
             let mut hello = [0u8; 10];
-            use std::io::Read;
             first.read_exact(&mut hello).unwrap();
+            assert_eq!(
+                u16::from_be_bytes([hello[4], hello[5]]),
+                PROTOCOL_VERSION_AUDIO
+            );
+            drop(first);
+
+            // Hôte v1 : il refuse la version 2.
+            let (mut second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut hello = [0u8; 10];
+            second.read_exact(&mut hello).unwrap();
             assert_eq!(
                 u16::from_be_bytes([hello[4], hello[5]]),
                 PROTOCOL_VERSION_ACK
             );
-            // Ancien hôte : il refuse la version 2 en fermant la connexion.
-            drop(first);
+            drop(second);
 
-            let (second, _) = listener.accept().unwrap();
-            second
+            let (third, _) = listener.accept().unwrap();
+            third
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            let mut reader = BufReader::new(second.try_clone().unwrap());
+            let mut reader = BufReader::new(third.try_clone().unwrap());
             let (version, code) = read_client_hello(&mut reader).unwrap();
             assert_eq!(version, PROTOCOL_VERSION);
             assert_eq!(code, 135_790);
-            let mut writer = BufWriter::new(second.try_clone().unwrap());
+            let mut writer = BufWriter::new(third.try_clone().unwrap());
             write_server_hello(&mut writer, STATUS_OK, "Ancien hôte").unwrap();
             write_frame(
                 &mut writer,
@@ -518,6 +590,56 @@ mod tests {
         match event {
             ViewerEvent::Connected { server_name } => assert_eq!(server_name, "Ancien hôte"),
             other => panic!("événement inattendu : {other:?}"),
+        }
+        viewer.stop();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn viewer_v3_receives_interleaved_audio_and_video() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let jpeg = sample_jpeg(24, 16);
+        let pcm = vec![0x42u8; AUDIO_PACKET_BYTES];
+        let jpeg_for_server = jpeg.clone();
+        let pcm_for_server = pcm.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (version, code) = read_client_hello(&mut reader).unwrap();
+            assert_eq!(version, PROTOCOL_VERSION_AUDIO);
+            assert_eq!(code, 246_801);
+            let mut writer = BufWriter::new(stream);
+            write_server_hello(&mut writer, STATUS_OK, "Hôte audio").unwrap();
+            write_audio_packet(&mut writer, 1, &pcm_for_server).unwrap();
+            write_frame(
+                &mut writer,
+                FrameHeader {
+                    width: 24,
+                    height: 16,
+                    seq: 1,
+                    payload_len: jpeg_for_server.len() as u32,
+                },
+                &jpeg_for_server,
+            )
+            .unwrap();
+            writer.flush().unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+
+        let mut viewer = connect_viewer(addr, 246_801, || {});
+        let frame = wait_for_frame(&viewer, Duration::from_secs(5))
+            .expect("la trame vidéo aurait dû arriver malgré l'audio");
+        assert_eq!((frame.width, frame.height), (24, 16));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && viewer.audio_packets() == 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(viewer.audio_packets(), 1);
+        while let Ok(event) = viewer.events.try_recv() {
+            if let ViewerEvent::Error(message) = event {
+                panic!("erreur inattendue : {message}");
+            }
         }
         viewer.stop();
         server.join().unwrap();

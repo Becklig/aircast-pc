@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod audio;
 mod capture;
 mod cursor;
 mod discovery;
@@ -8,6 +9,7 @@ mod host;
 mod net;
 mod protocol;
 mod settings;
+mod theme;
 mod update;
 mod viewer;
 

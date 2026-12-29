@@ -9,15 +9,23 @@
 //!                      | sequence:u64 | longueur:u32 | jpeg[...]
 //! ```
 //!
-//! Deux versions du protocole coexistent :
+//! Serveur -> Client :  type:u8 (=2) | sequence:u64 | longueur:u32
+//!                      | pcm_s16le[...]              (version 3 uniquement)
+//!
+//! Trois versions du protocole coexistent :
 //! - version 1 : diffusion continue, sans accusé de réception (AirCast PC 1.1) ;
 //! - version 2 : le spectateur renvoie `sequence:u64` après avoir décodé chaque
 //!   trame ; le partageur n'envoie la suivante qu'après cet accusé de réception
 //!   et saute les images intermédiaires. Le réseau ne peut donc plus accumuler
-//!   de retard quand le débit ou le décodage ralentit.
+//!   de retard quand le débit ou le décodage ralentit ;
+//! - version 3 : identique à la version 2, avec en plus des paquets audio PCM
+//!   48 kHz stéréo 16 bits entrelacés (20 ms par paquet) lorsque l'hôte active
+//!   le partage de l'audio du système. Les anciens spectateurs ne reçoivent
+//!   jamais de paquets audio : ils négocient la version 1 ou 2.
 //!
-//! Le serveur accepte les deux versions ; un spectateur récent tente la version
-//! 2 puis se rabat sur la version 1 s'il parle à un partageur plus ancien.
+//! Le serveur accepte les trois versions ; un spectateur récent tente la
+//! version 3, puis se rabat sur la version 2 puis la version 1 s'il parle à un
+//! partageur plus ancien.
 
 use std::io::{self, Read, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,7 +34,9 @@ pub const MAGIC: [u8; 4] = *b"AIRC";
 pub const PROTOCOL_VERSION: u16 = 1;
 /// Version avec acquittement de chaque trame (pas d'accumulation de retard).
 pub const PROTOCOL_VERSION_ACK: u16 = 2;
-pub const MAX_SUPPORTED_VERSION: u16 = PROTOCOL_VERSION_ACK;
+/// Version avec acquittement vidéo et paquets audio PCM.
+pub const PROTOCOL_VERSION_AUDIO: u16 = 3;
+pub const MAX_SUPPORTED_VERSION: u16 = PROTOCOL_VERSION_AUDIO;
 /// Taille d'un accusé de réception : `sequence:u64` en big-endian.
 pub const ACK_LEN: usize = 8;
 pub const DEFAULT_PORT: u16 = 47800;
@@ -38,9 +48,20 @@ pub const STATUS_BAD_CODE: u8 = 1;
 
 pub const FRAME_KIND: u8 = 1;
 pub const FRAME_HEADER_LEN: usize = 21;
+pub const AUDIO_KIND: u8 = 2;
+/// `type:u8 (=2) | sequence:u64 | longueur:u32`
+pub const AUDIO_HEADER_LEN: usize = 13;
 pub const MAX_NAME_BYTES: usize = 96;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_AUDIO_BYTES: usize = 64 * 1024;
 pub const MAX_DIMENSION: u32 = 16_384;
+/// Format audio imposé par le protocole v3.
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u16 = 2;
+pub const AUDIO_BITS_PER_SAMPLE: u16 = 16;
+/// 20 ms de PCM : 960 trames × 2 canaux × 2 octets = 3840 octets.
+pub const AUDIO_PACKET_FRAMES: usize = 960;
+pub const AUDIO_PACKET_BYTES: usize = AUDIO_PACKET_FRAMES * AUDIO_CHANNELS as usize * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameHeader {
@@ -48,6 +69,20 @@ pub struct FrameHeader {
     pub height: u32,
     pub seq: u64,
     pub payload_len: u32,
+}
+
+/// En-tête d'un paquet audio (sans le type de paquet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioHeader {
+    pub seq: u64,
+    pub payload_len: u32,
+}
+
+/// En-tête d'un paquet reçu sur le fil (vidéo ou audio).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketHeader {
+    Video(FrameHeader),
+    Audio(AudioHeader),
 }
 
 fn invalid_data(message: &'static str) -> io::Error {
@@ -166,22 +201,30 @@ pub fn write_frame(writer: &mut impl Write, header: FrameHeader, payload: &[u8])
     writer.flush()
 }
 
+fn decode_frame_header(buf: &[u8; FRAME_HEADER_LEN - 1]) -> io::Result<FrameHeader> {
+    // `buf` contient l'en-tête vidéo sans son octet de type.
+    let header = FrameHeader {
+        width: u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
+        height: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+        seq: u64::from_be_bytes([
+            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+        ]),
+        payload_len: u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]),
+    };
+    validate_frame_header(&header)?;
+    Ok(header)
+}
+
+#[cfg(test)]
 pub fn read_frame_header(reader: &mut impl Read) -> io::Result<FrameHeader> {
     let mut buf = [0u8; FRAME_HEADER_LEN];
     reader.read_exact(&mut buf)?;
     if buf[0] != FRAME_KIND {
         return Err(invalid_data("type de trame inconnu"));
     }
-    let header = FrameHeader {
-        width: u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]),
-        height: u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]),
-        seq: u64::from_be_bytes([
-            buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15], buf[16],
-        ]),
-        payload_len: u32::from_be_bytes([buf[17], buf[18], buf[19], buf[20]]),
-    };
-    validate_frame_header(&header)?;
-    Ok(header)
+    let mut body = [0u8; FRAME_HEADER_LEN - 1];
+    body.copy_from_slice(&buf[1..]);
+    decode_frame_header(&body)
 }
 
 pub fn read_frame_payload(reader: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
@@ -191,6 +234,72 @@ pub fn read_frame_payload(reader: &mut impl Read, len: usize) -> io::Result<Vec<
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload)?;
     Ok(payload)
+}
+
+pub fn validate_audio_header(header: &AudioHeader) -> io::Result<()> {
+    if header.payload_len == 0 || header.payload_len as usize > MAX_AUDIO_BYTES {
+        return Err(invalid_data("taille de paquet audio invalide"));
+    }
+    Ok(())
+}
+
+pub fn audio_header_bytes(header: &AudioHeader) -> [u8; AUDIO_HEADER_LEN] {
+    let mut buf = [0u8; AUDIO_HEADER_LEN];
+    buf[0] = AUDIO_KIND;
+    buf[1..9].copy_from_slice(&header.seq.to_be_bytes());
+    buf[9..13].copy_from_slice(&header.payload_len.to_be_bytes());
+    buf
+}
+
+/// Envoie un paquet audio PCM (protocole v3).
+pub fn write_audio_packet(writer: &mut impl Write, seq: u64, payload: &[u8]) -> io::Result<()> {
+    let header = AudioHeader {
+        seq,
+        payload_len: payload.len() as u32,
+    };
+    validate_audio_header(&header)?;
+    if payload.len() != header.payload_len as usize {
+        return Err(invalid_data("taille de paquet audio incohérente"));
+    }
+    let head = audio_header_bytes(&header);
+    writer.write_all(&head)?;
+    writer.write_all(payload)?;
+    writer.flush()
+}
+
+pub fn read_audio_payload(reader: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
+    if len == 0 || len > MAX_AUDIO_BYTES {
+        return Err(invalid_data("taille de paquet audio invalide"));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+/// Lit le type de paquet puis l'en-tête correspondant (vidéo ou audio).
+pub fn read_packet_header(reader: &mut impl Read) -> io::Result<PacketHeader> {
+    let mut kind = [0u8; 1];
+    reader.read_exact(&mut kind)?;
+    match kind[0] {
+        FRAME_KIND => {
+            let mut body = [0u8; FRAME_HEADER_LEN - 1];
+            reader.read_exact(&mut body)?;
+            decode_frame_header(&body).map(PacketHeader::Video)
+        }
+        AUDIO_KIND => {
+            let mut body = [0u8; AUDIO_HEADER_LEN - 1];
+            reader.read_exact(&mut body)?;
+            let header = AudioHeader {
+                seq: u64::from_be_bytes([
+                    body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+                ]),
+                payload_len: u32::from_be_bytes([body[8], body[9], body[10], body[11]]),
+            };
+            validate_audio_header(&header)?;
+            Ok(PacketHeader::Audio(header))
+        }
+        _ => Err(invalid_data("type de trame inconnu")),
+    }
 }
 
 /// Code de sécurité à 6 chiffres (000000 à 999999).
@@ -285,18 +394,86 @@ mod tests {
     }
 
     #[test]
-    fn version_2_hello_is_accepted_and_unknown_versions_rejected() {
-        let mut buf = Vec::new();
-        write_client_hello_version(&mut buf, PROTOCOL_VERSION_ACK, 42).unwrap();
-        let mut cursor = Cursor::new(buf);
-        let (version, code) = read_client_hello(&mut cursor).unwrap();
-        assert_eq!(version, PROTOCOL_VERSION_ACK);
-        assert_eq!(code, 42);
+    fn version_2_and_3_hello_are_accepted_and_unknown_versions_rejected() {
+        for expected in [
+            PROTOCOL_VERSION,
+            PROTOCOL_VERSION_ACK,
+            PROTOCOL_VERSION_AUDIO,
+        ] {
+            let mut buf = Vec::new();
+            write_client_hello_version(&mut buf, expected, 42).unwrap();
+            let mut cursor = Cursor::new(buf);
+            let (version, code) = read_client_hello(&mut cursor).unwrap();
+            assert_eq!(version, expected);
+            assert_eq!(code, 42);
+        }
 
         let mut buf = Vec::new();
         write_client_hello_version(&mut buf, 99, 42).unwrap();
         let mut cursor = Cursor::new(buf);
         assert!(read_client_hello(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn audio_packet_roundtrip_and_demux() {
+        let pcm = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut buf = Vec::new();
+        write_audio_packet(&mut buf, 42, &pcm).unwrap();
+        assert_eq!(buf.len(), AUDIO_HEADER_LEN + pcm.len());
+        let mut cursor = Cursor::new(buf);
+        let header = read_packet_header(&mut cursor).unwrap();
+        match header {
+            PacketHeader::Audio(header) => {
+                assert_eq!(header.seq, 42);
+                assert_eq!(header.payload_len, pcm.len() as u32);
+                let payload = read_audio_payload(&mut cursor, header.payload_len as usize).unwrap();
+                assert_eq!(payload, pcm);
+            }
+            other => panic!("paquet audio attendu, obtenu {other:?}"),
+        }
+
+        // Un flux mixte vidéo + audio est correctement démultiplexé.
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let mut buf = Vec::new();
+        write_frame(
+            &mut buf,
+            FrameHeader {
+                width: 16,
+                height: 8,
+                seq: 7,
+                payload_len: jpeg.len() as u32,
+            },
+            &jpeg,
+        )
+        .unwrap();
+        write_audio_packet(&mut buf, 9, &pcm).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let PacketHeader::Video(video) = read_packet_header(&mut cursor).unwrap() else {
+            panic!("en-tête vidéo attendu");
+        };
+        assert_eq!((video.width, video.height, video.seq), (16, 8, 7));
+        let read_jpeg = read_frame_payload(&mut cursor, video.payload_len as usize).unwrap();
+        assert_eq!(read_jpeg, jpeg);
+        let PacketHeader::Audio(audio) = read_packet_header(&mut cursor).unwrap() else {
+            panic!("en-tête audio attendu");
+        };
+        assert_eq!((audio.seq, audio.payload_len), (9, pcm.len() as u32));
+        let read_pcm = read_audio_payload(&mut cursor, audio.payload_len as usize).unwrap();
+        assert_eq!(read_pcm, pcm);
+    }
+
+    #[test]
+    fn invalid_audio_packet_is_rejected() {
+        let mut buf = Vec::new();
+        let header = AudioHeader {
+            seq: 1,
+            payload_len: 0,
+        };
+        assert!(write_audio_packet(&mut buf, header.seq, &[]).is_err());
+        let mut buf = Vec::new();
+        write_audio_packet(&mut buf, 1, &[0u8; MAX_AUDIO_BYTES + 1]).unwrap_err();
+        let mut cursor = Cursor::new(vec![99u8, 0, 0]);
+        assert!(read_packet_header(&mut cursor).is_err());
     }
 
     #[test]

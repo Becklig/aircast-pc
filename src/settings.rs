@@ -10,8 +10,11 @@ pub struct Settings {
     pub quality: u8,
     pub max_width: u32,
     pub show_cursor: bool,
+    pub share_audio: bool,
     pub port: u16,
     pub check_updates_on_start: bool,
+    /// Identifiant du thème de l'interface (voir `theme::THEMES`).
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -21,8 +24,10 @@ impl Default for Settings {
             quality: 70,
             max_width: 1280,
             show_cursor: false,
+            share_audio: false,
             port: crate::protocol::DEFAULT_PORT,
             check_updates_on_start: true,
+            theme: crate::theme::DEFAULT_THEME_ID.to_string(),
         }
     }
 }
@@ -36,8 +41,10 @@ impl Settings {
             "quality": self.quality,
             "max_width": self.max_width,
             "show_cursor": self.show_cursor,
+            "share_audio": self.share_audio,
             "port": self.port,
             "check_updates_on_start": self.check_updates_on_start,
+            "theme": self.theme,
         })
         .to_string()
     }
@@ -73,17 +80,29 @@ impl Settings {
             .get("show_cursor")
             .and_then(Value::as_bool)
             .unwrap_or(defaults.show_cursor);
+        let share_audio = value
+            .get("share_audio")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.share_audio);
         let check_updates_on_start = value
             .get("check_updates_on_start")
             .and_then(Value::as_bool)
             .unwrap_or(defaults.check_updates_on_start);
+        let theme = value
+            .get("theme")
+            .and_then(Value::as_str)
+            .filter(|id| crate::theme::is_valid_id(id))
+            .map(str::to_string)
+            .unwrap_or(defaults.theme);
         Self {
             fps,
             quality,
             max_width,
             show_cursor,
+            share_audio,
             port,
             check_updates_on_start,
+            theme,
         }
     }
 
@@ -252,24 +271,36 @@ mod tests {
             quality: 85,
             max_width: 1920,
             show_cursor: true,
+            share_audio: true,
             port: 50000,
             check_updates_on_start: false,
+            theme: "dracula".to_string(),
         };
         assert_eq!(Settings::from_json(&settings.to_json()), settings);
 
         let clamped = Settings::from_json(
-            r#"{"fps":999,"quality":5,"max_width":1234,"port":80,"show_cursor":"oui"}"#,
+            r#"{"fps":999,"quality":5,"max_width":1234,"port":80,"show_cursor":"oui","share_audio":true,"theme":"inconnu"}"#,
         );
         assert_eq!(clamped.fps, 60);
         assert_eq!(clamped.quality, 30);
         assert_eq!(clamped.max_width, 1280);
         assert_eq!(clamped.port, 47800);
         assert!(!clamped.show_cursor);
+        assert!(clamped.share_audio);
         assert!(clamped.check_updates_on_start);
+        assert_eq!(clamped.theme, "nordic");
 
         assert_eq!(Settings::from_json("not json"), Settings::default());
+        // Un fichier de la version 1.3.0 (sans audio ni thème) reste lisible.
+        let legacy = Settings::from_json(r#"{"fps":45,"quality":80,"max_width":1600}"#);
+        assert_eq!(legacy.fps, 45);
+        assert_eq!(legacy.quality, 80);
+        assert_eq!(legacy.max_width, 1600);
+        assert!(!legacy.share_audio);
+        assert_eq!(legacy.theme, "nordic");
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn desktop_exec_quotes_and_escapes() {
         assert_eq!(

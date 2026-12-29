@@ -7,7 +7,8 @@ UTILISATION RAPIDE
    - ouvrez AirCast PC et choisissez « Partager » dans la barre latérale ;
    - choisissez « Écran complet » ou « Application (fenêtre) » et la cible à partager ;
    - réglez la fluidité (jusqu'à 60 images/s), la qualité et la résolution, et cochez
-     « Afficher le curseur de la souris » si vous voulez inclure le pointeur ;
+     « Afficher le curseur de la souris » si vous voulez inclure le pointeur et/ou
+     « Partager l'audio du système » pour transmettre le son du PC (spectateurs 1.4+) ;
    - cliquez sur « Démarrer le partage » ;
    - notez l'adresse affichée (ex. 192.168.1.20:47800) et le code de sécurité à 6 chiffres.
    - Si Windows demande l'autorisation d'accéder au réseau, autorisez les réseaux privés.
@@ -21,9 +22,11 @@ UTILISATION RAPIDE
 3. Le bouton « Plein écran (F11) » (ou un double-clic sur la vidéo) passe en plein écran.
    Échap ou F11 permet d'en sortir.
 
-4. L'onglet « Réglages » permet de configurer le lancement automatique, la vérification
-   des mises à jour et d'afficher les raccourcis clavier (Ctrl+Maj+S : démarrer/arrêter le
-   partage, Ctrl+H : réduire l'application, F11 : plein écran).
+4. L'onglet « Réglages » permet de choisir parmi dix thèmes de couleurs, d'activer le
+   partage de l'audio du système, le lancement automatique et la vérification des mises à
+   jour, et d'afficher les raccourcis clavier (Ctrl+Maj+S : démarrer/arrêter le partage,
+   Ctrl+H : réduire l'application, F11 : plein écran). Cliquez sur « Enregistrer » pour
+   conserver les réglages (ils le sont aussi à la fermeture).
 
 MISES À JOUR
 ------------
@@ -43,6 +46,13 @@ CONSEILS
 - La capture d'une fenêtre individuelle dépend du système : sous Windows elle fonctionne
   pour la plupart des applications ; les jeux en plein écran exclusif peuvent nécessiter
   le partage de l'écran complet.
+- Audio : cochez « Partager l'audio du système » avant de démarrer le partage. Le son est
+  capturé sur la sortie par défaut de Windows (WASAPI) et lu automatiquement chez les
+  spectateurs équipés d'AirCast PC 1.4 ou plus récent. Vérifiez le volume des deux PC ;
+  l'état de l'audio est indiqué dans la carte « Code de sécurité & Adresse ».
+- Thèmes : Nordic Dark, Amethyst Night, Crisp Light, Cyber Teal, Carbon & Amber,
+  Forest Moss, Warm Cream & Navy, Solarized Dark, Dracula / Retro Cyber et
+  Monochrome Stealth.
 
 Désinstallation : Paramètres Windows > Applications > AirCast PC, ou le raccourci « Désinstaller AirCast PC » du menu Démarrer.
 
