@@ -5,6 +5,7 @@ mod audio;
 mod capture;
 mod cursor;
 mod discovery;
+mod firewall;
 mod host;
 mod net;
 mod protocol;

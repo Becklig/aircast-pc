@@ -41,11 +41,15 @@ CONSEILS
 - Les deux PC doivent être sur le même réseau local (Wi-Fi ou Ethernet).
 - Le code de sécurité protège l'accès au partage : ne le communiquez qu'à des personnes de confiance.
 - Les flux ne sont pas chiffrés : utilisez AirCast PC sur un réseau de confiance.
-- En cas de blocage, vérifiez que le pare-feu autorise aircast-pc.exe sur le réseau privé
-  (port TCP 47800 et port UDP 47801 pour la découverte automatique).
 - La capture d'une fenêtre individuelle dépend du système : sous Windows elle fonctionne
   pour la plupart des applications ; les jeux en plein écran exclusif peuvent nécessiter
   le partage de l'écran complet.
+- Pare-feu : au premier démarrage d'un partage, Windows demande l'autorisation
+  d'ajouter les règles d'entrée (TCP 47800 à 47804 et UDP 47801). Acceptez-la :
+  sans cela, les autres PC ne peuvent pas se connecter à cet ordinateur (le sens
+  Windows → Linux est bloqué par le pare-feu Windows, contrairement au sens
+  Linux → Windows). En cas de refus, cliquez sur « Autoriser dans le pare-feu
+  Windows », ou autorisez aircast-pc.exe dans Pare-feu Windows Defender.
 - Audio : cochez « Partager l'audio du système » avant de démarrer le partage. Le son est
   capturé sur la sortie par défaut de Windows (WASAPI) et lu automatiquement chez les
   spectateurs équipés d'AirCast PC 1.4 ou plus récent. Vérifiez le volume des deux PC ;

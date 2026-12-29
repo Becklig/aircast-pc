@@ -104,7 +104,12 @@ Le thème se choisit dans **Réglages → Thème de l'interface** et s'applique 
 
 ## Pare-feu
 
-- **Windows** : au premier lancement, autorisez `aircast-pc.exe` sur les **réseaux privés** (le port TCP 47800 en entrée et le port UDP 47801 pour la découverte automatique). Le pare-feu peut aussi demander une autorisation sur le PC spectateur pour le trafic sortant.
+- **Windows** : au premier démarrage d'un partage, AirCast PC demande l'autorisation de configurer le pare-feu Windows (invitation UAC) et ajoute automatiquement les règles d'entrée pour le port TCP 47800 (et les 4 ports suivants) et le port UDP 47801 pour la découverte, sur tous les profils réseau. Acceptez l'invitation ; en cas de refus, le partage démarre mais les autres PC ne pourront pas s'y connecter. Vous pouvez aussi autoriser `aircast-pc.exe` manuellement dans **Pare-feu Windows Defender → Autoriser une application** (cochez **Privé** et **Public**), ou exécuter dans une invite de commandes **administrateur** :
+  ```bat
+  netsh advfirewall firewall add rule name=AirCastPC dir=in action=allow protocol=TCP localport=47800-47804 profile=any
+  netsh advfirewall firewall add rule name=AirCastPC-Discovery dir=in action=allow protocol=UDP localport=47801 profile=any
+  ```
+  Si une règle de blocage a été créée lors d'une demande précédente, supprimez-la dans **Pare-feu Windows Defender → Paramètres avancés → Règles de trafic entrant** (ou laissez AirCast PC le faire automatiquement). Le pare-feu peut aussi demander une autorisation sur le PC spectateur pour le trafic sortant.
 - **Linux** : si un pare-feu local est actif (firewalld, ufw…), ouvrez le port TCP utilisé et le port UDP de découverte, par exemple :
   ```bash
   sudo firewall-cmd --add-port=47800/tcp --add-port=47801/udp
@@ -125,7 +130,7 @@ Le thème se choisit dans **Réglages → Thème de l'interface** et s'applique 
 
 | Problème | Pistes |
 | --- | --- |
-| « Connexion impossible » | Vérifiez que le partage est démarré, que l'adresse et le port sont bons, que le pare-feu autorise le port, et que les deux PC sont sur le même réseau. |
+| « Connexion impossible » | Vérifiez que le partage est démarré, que l'adresse et le port sont bons, que les deux PC sont sur le même réseau, et que le **pare-feu du PC qui partage** autorise les connexions entrantes (sous Windows, acceptez l'invitation UAC au démarrage du partage ou vérifiez les règles dans **Pare-feu Windows Defender**). Le sens Windows → Linux exige cette autorisation côté Windows ; le sens Linux → Windows n'en a pas besoin côté Windows. |
 | « Code de sécurité incorrect » | Relisez le code affiché sur le PC hôte ; il change si vous cliquez sur **Régénérer** ou relancez le partage. |
 | Capture impossible sous Linux Wayland | Installez `xdg-desktop-portal` et le portail de votre bureau (`xdg-desktop-portal-kde`, `xdg-desktop-portal-gnome`, `xdg-desktop-portal-wlr`…), reconnectez-vous, puis relancez le partage. En cas de doute, testez avec `aircast-pc --probe`. |
 | Capture noire | Sous Wayland, vérifiez que l'autorisation de partage a bien été accordée dans la fenêtre du portail. Sous Windows, un jeu ou une application en plein écran exclusif peut gêner la capture ; essayez le mode fenêtré. |
@@ -204,7 +209,7 @@ L'exécutable obtenu est `target/x86_64-pc-windows-gnu/release/aircast-pc.exe`. 
 Le script `scripts/build-release.sh` construit l'exécutable Linux, puis (si les outils sont présents) les paquets `.deb`, `.rpm`, `.AppImage`, ainsi que l'installateur et le portable Windows :
 
 ```bash
-export VERSION=1.4.0
+export VERSION=1.4.1
 export PKG_CONFIG_PATH=/chemin/vers/pipewire/lib/pkgconfig   # si nécessaire
 export ZIG=/chemin/vers/zig
 export PATH="/chemin/vers/cargo-zigbuild:$PATH"

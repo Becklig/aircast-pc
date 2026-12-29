@@ -117,7 +117,7 @@ fn connect_first(addrs: &[SocketAddr]) -> Result<TcpStream, String> {
         }
     }
     Err(format!(
-        "Connexion impossible (le PC est-il allumé, sur le même réseau, avec le partage lancé ?) : {last_error}"
+        "Connexion impossible (le PC est-il allumé, sur le même réseau, avec le partage lancé et autorisé dans son pare-feu ?) : {last_error}"
     ))
 }
 

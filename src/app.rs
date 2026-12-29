@@ -98,6 +98,11 @@ pub struct AirCastApp {
     code: u32,
     host: Option<HostHandle>,
     host_error: Option<String>,
+    // Autorisation du pare-feu Windows (hôte)
+    firewall_rx: Option<Receiver<Result<(), String>>>,
+    firewall_requesting: bool,
+    firewall_ok: bool,
+    firewall_error: Option<String>,
     // Configuration du spectateur et découverte locale
     discovery: Option<DiscoveryHandle>,
     discovered_hosts: Vec<DiscoveredHost>,
@@ -164,6 +169,10 @@ impl AirCastApp {
             code: random_code(),
             host: None,
             host_error: None,
+            firewall_rx: None,
+            firewall_requesting: false,
+            firewall_ok: false,
+            firewall_error: None,
             discovery: if cfg!(test) {
                 None
             } else {
@@ -350,8 +359,57 @@ impl AirCastApp {
             share_audio: self.share_audio,
         };
         match start_host(config) {
-            Ok(host) => self.host = Some(host),
+            Ok(host) => {
+                self.host = Some(host);
+                self.start_firewall_setup();
+            }
             Err(error) => self.host_error = Some(error),
+        }
+    }
+
+    fn start_firewall_setup(&mut self) {
+        if !cfg!(windows) || cfg!(test) || self.firewall_requesting || self.firewall_ok {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.firewall_requesting = true;
+        self.firewall_error = None;
+        self.firewall_rx = Some(receiver);
+        let ctx = self.ctx_handle.clone();
+        let spawned = std::thread::Builder::new()
+            .name("aircast-firewall".to_string())
+            .spawn(move || {
+                let result = crate::firewall::ensure_host_rules();
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            });
+        if spawned.is_err() {
+            self.firewall_rx = None;
+            self.firewall_requesting = false;
+            self.firewall_error = Some(
+                "Impossible de démarrer la demande d'autorisation du pare-feu Windows.".to_string(),
+            );
+        }
+    }
+
+    fn poll_firewall(&mut self) {
+        let result = self
+            .firewall_rx
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok());
+        if let Some(result) = result {
+            self.firewall_rx = None;
+            self.firewall_requesting = false;
+            match result {
+                Ok(()) => {
+                    self.firewall_ok = true;
+                    self.firewall_error = None;
+                }
+                Err(message) => {
+                    self.firewall_ok = false;
+                    self.firewall_error = Some(message);
+                }
+            }
         }
     }
 
@@ -1135,6 +1193,47 @@ impl AirCastApp {
                     });
                     if let Some(detail) = audio_detail {
                         ui.label(RichText::new(detail).size(11.0).color(th().muted));
+                    }
+                    #[cfg(windows)]
+                    {
+                        if self.firewall_requesting {
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(
+                                        "Pare-feu Windows : demande d'autorisation en cours…",
+                                    )
+                                    .size(11.5)
+                                    .color(th().muted),
+                                );
+                            });
+                        } else if let Some(message) = &self.firewall_error {
+                            ui.add_space(6.0);
+                            error_banner(ui, message);
+                            ui.add_space(4.0);
+                            if painted_button(
+                                ui,
+                                "Autoriser dans le pare-feu Windows",
+                                Some(Icon::Check),
+                                th().card_soft,
+                                Stroke::new(1.0, th().border),
+                                th().text,
+                                Vec2::new(ui.available_width(), 30.0),
+                                12.5,
+                            )
+                            .clicked()
+                            {
+                                self.start_firewall_setup();
+                            }
+                        } else if self.firewall_ok {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Pare-feu Windows : autorisé pour le réseau local")
+                                    .size(11.5)
+                                    .color(th().success),
+                            );
+                        }
                     }
                     ui.add_space(10.0);
                     if painted_button(
@@ -2040,6 +2139,7 @@ impl eframe::App for AirCastApp {
                 self.discovered_hosts = hosts;
             }
         }
+        self.poll_firewall();
         self.poll_viewer(&ctx);
         self.poll_update(&ctx);
 
