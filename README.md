@@ -28,6 +28,7 @@ AirCast PC est prévu pour **Windows** et **Linux** : un PC diffuse son écran, 
 - **Raccourcis clavier** : `Ctrl+Maj+S` démarre ou arrête le partage, `Ctrl+H` réduit l'application, `F11` bascule le plein écran de la visionneuse.
 - **Mises à jour intégrées** : AirCast PC vérifie discrètement au démarrage si une nouvelle version est publiée sur GitHub (option désactivable dans **Réglages**) ; un bouton **Mise à jour** apparaît dans l'en-tête et la section **Mise à jour & Système** des Réglages permet de la télécharger et de l'installer.
 - Messages d'erreur et interface entièrement en français.
+- Interface habillée avec les polices **Public Sans** (titres, menus et textes) et **JetBrains Mono** (codes de sécurité, adresses IP et ports).
 - Un seul exécutable, sans dépendance à un navigateur ni à Electron.
 
 ## Téléchargement et installation
@@ -211,7 +212,7 @@ L'exécutable obtenu est `target/x86_64-pc-windows-gnu/release/aircast-pc.exe`. 
 Le script `scripts/build-release.sh` construit l'exécutable Linux, puis (si les outils sont présents) les paquets `.deb`, `.rpm`, `.AppImage`, ainsi que l'installateur et le portable Windows :
 
 ```bash
-export VERSION=1.4.2
+export VERSION=1.4.3
 export PKG_CONFIG_PATH=/chemin/vers/pipewire/lib/pkgconfig   # si nécessaire
 export ZIG=/chemin/vers/zig
 export PATH="/chemin/vers/cargo-zigbuild:$PATH"
@@ -244,14 +245,14 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 │   ├── viewer.rs               Client TCP, connexion, réception, décodage JPEG, lecture audio, repli v2/v1
 │   └── update.rs               Vérification GitHub, téléchargement et installation des mises à jour
 ├── vendor/xcap/                xcap 0.11 patché (curseur KDE/portail et capture de fenêtres)
-├── assets/                     Icônes (PNG 32→512, ICO)
+├── assets/                     Icônes (PNG 32→512, ICO), logo source et polices Public Sans / JetBrains Mono
 ├── docs/                       Captures d'écran de l'interface pour le README
 ├── packaging/
 │   ├── linux/                  .desktop, AppRun, configuration nFPM (.deb/.rpm)
 │   └── windows/                Script NSIS et LISEZMOI.txt
 ├── scripts/
 │   ├── build-release.sh        Construction des paquets de release
-│   └── make_icons.py           Génération des icônes (Pillow)
+│   └── make_icons.py           Génération des icônes depuis le logo source (Pillow)
 ├── LICENSE                     MIT
 └── README.md
 ```
@@ -287,3 +288,5 @@ Les fichiers sont déposés dans `dist/` avec un récapitulatif `SHA256SUMS.txt`
 
 Distribué sous licence **MIT** — voir [LICENSE](LICENSE).  
 Copyright © 2026 Becklig.
+
+Les polices **Public Sans** et **JetBrains Mono** sont distribuées sous licence **SIL Open Font License 1.1** — voir [assets/fonts/PublicSans-OFL.txt](assets/fonts/PublicSans-OFL.txt) et [assets/fonts/JetBrainsMono-OFL.txt](assets/fonts/JetBrainsMono-OFL.txt).

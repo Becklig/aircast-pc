@@ -14,7 +14,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Stroke, Vec2,
 };
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::{mpsc::Receiver, Arc};
 use std::time::{Duration, Instant};
 
 fn th() -> Theme {
@@ -112,6 +112,7 @@ pub struct AirCastApp {
     viewer_status: ViewerStatus,
     texture: Option<egui::TextureHandle>,
     texture_size: [usize; 2],
+    logo_texture: Option<egui::TextureHandle>,
     fullscreen: bool,
     focus_code: bool,
     // Statistiques de réception
@@ -150,7 +151,9 @@ impl AirCastApp {
             Settings::load()
         };
         theme::set_active(theme::by_id(&loaded.theme));
+        setup_fonts(&ctx);
         setup_style(&ctx);
+        let logo_texture = load_logo_texture(&ctx);
         let mut app = Self {
             tab: Tab::Share,
             monitors: Vec::new(),
@@ -185,6 +188,7 @@ impl AirCastApp {
             viewer_status: ViewerStatus::Idle,
             texture: None,
             texture_size: [0, 0],
+            logo_texture,
             fullscreen: false,
             focus_code: false,
             rx_window_start: Instant::now(),
@@ -646,7 +650,8 @@ impl AirCastApp {
             ui.label(
                 RichText::new(format!("AirCast PC {}", update::CURRENT_VERSION))
                     .size(18.0)
-                    .strong(),
+                    .strong()
+                    .family(bold_family()),
             );
         });
         ui.add_space(8.0);
@@ -695,6 +700,7 @@ impl AirCastApp {
                     RichText::new(format!("La version {} est disponible.", release.version))
                         .size(15.5)
                         .strong()
+                        .family(bold_family())
                         .color(th().success),
                 );
                 if !release.notes.is_empty() {
@@ -760,6 +766,7 @@ impl AirCastApp {
                     RichText::new(format!("La version {version} a été téléchargée."))
                         .size(15.0)
                         .strong()
+                        .family(bold_family())
                         .color(th().success),
                 );
                 ui.add_space(4.0);
@@ -866,7 +873,7 @@ impl AirCastApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), egui::Sense::hover());
-                    draw_logo(ui.painter(), rect);
+                    draw_logo(ui.painter(), rect, self.logo_texture.as_ref());
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
@@ -874,6 +881,7 @@ impl AirCastApp {
                             RichText::new("AirCast PC")
                                 .size(18.5)
                                 .strong()
+                                .family(bold_family())
                                 .color(th().text),
                         );
                         ui.label(
@@ -1035,6 +1043,7 @@ impl AirCastApp {
                             RichText::new("CODE DE SÉCURITÉ")
                                 .size(11.0)
                                 .strong()
+                                .family(bold_family())
                                 .color(th().muted)
                                 .extra_letter_spacing(1.4),
                         );
@@ -1043,6 +1052,7 @@ impl AirCastApp {
                             RichText::new(display_code(code))
                                 .font(FontId::monospace(36.0))
                                 .strong()
+                                .family(bold_mono_family())
                                 .color(th().text),
                         );
                         ui.add_space(6.0);
@@ -1070,6 +1080,7 @@ impl AirCastApp {
                 RichText::new("ADRESSE DE CE PC :")
                     .size(11.0)
                     .strong()
+                    .family(bold_family())
                     .color(th().muted)
                     .extra_letter_spacing(1.0),
             );
@@ -1078,6 +1089,7 @@ impl AirCastApp {
                 RichText::new(&primary_address)
                     .font(FontId::monospace(15.5))
                     .strong()
+                    .family(bold_mono_family())
                     .color(th().text),
             );
             if addresses.len() > 1 {
@@ -1559,7 +1571,7 @@ impl AirCastApp {
                                                     ui.label(
                                                         RichText::new(&host.name)
                                                             .size(14.0)
-                                                            .strong()
+                                                            .strong().family(bold_family())
                                                             .color(th().text),
                                                     );
                                                     ui.label(
@@ -1734,7 +1746,8 @@ impl AirCastApp {
                 ui.label(
                     RichText::new(format!("depuis {server_name}"))
                         .size(14.0)
-                        .strong(),
+                        .strong()
+                        .family(bold_family()),
                 );
             }
             if let Some((width, height)) = self.rx_last_res {
@@ -1888,6 +1901,7 @@ impl AirCastApp {
                 RichText::new("Raccourcis clavier")
                     .size(13.0)
                     .strong()
+                    .family(bold_family())
                     .color(th().text),
             );
             ui.add_space(1.0);
@@ -1910,6 +1924,7 @@ impl AirCastApp {
                     RichText::new(format!("v{}", update::CURRENT_VERSION))
                         .size(13.0)
                         .strong()
+                        .family(bold_family())
                         .color(th().text),
                 );
                 match &self.update_state {
@@ -2229,6 +2244,87 @@ impl eframe::App for AirCastApp {
     }
 }
 
+fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("bold".into())
+}
+
+fn bold_mono_family() -> egui::FontFamily {
+    egui::FontFamily::Name("mono-bold".into())
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.remove("Ubuntu-Light");
+    fonts.font_data.remove("Hack");
+    fonts.font_data.insert(
+        "PublicSans".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/PublicSans-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "PublicSansBold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/PublicSans-Bold.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "JetBrainsMono".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/JetBrainsMono-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "JetBrainsMonoBold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/JetBrainsMono-Bold.ttf"
+        ))),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Proportional,
+        vec![
+            "PublicSans".to_owned(),
+            "JetBrainsMono".to_owned(),
+            "egui-icons".to_owned(),
+        ],
+    );
+    fonts.families.insert(
+        egui::FontFamily::Monospace,
+        vec![
+            "JetBrainsMono".to_owned(),
+            "PublicSans".to_owned(),
+            "egui-icons".to_owned(),
+        ],
+    );
+    fonts.families.insert(
+        bold_family(),
+        vec![
+            "PublicSansBold".to_owned(),
+            "PublicSans".to_owned(),
+            "JetBrainsMono".to_owned(),
+            "egui-icons".to_owned(),
+        ],
+    );
+    fonts.families.insert(
+        bold_mono_family(),
+        vec![
+            "JetBrainsMonoBold".to_owned(),
+            "JetBrainsMono".to_owned(),
+            "PublicSans".to_owned(),
+            "egui-icons".to_owned(),
+        ],
+    );
+    ctx.set_fonts(fonts);
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    Some(ctx.load_texture("aircast-logo", color, egui::TextureOptions::LINEAR))
+}
+
 fn setup_style(ctx: &egui::Context) {
     let palette = th();
     let mut visuals = if palette.light {
@@ -2407,6 +2503,7 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
         RichText::new(text)
             .size(11.0)
             .strong()
+            .family(bold_family())
             .color(th().muted)
             .extra_letter_spacing(1.1),
     );
@@ -2415,7 +2512,13 @@ fn section_title(ui: &mut egui::Ui, text: &str) {
 fn page_heading(ui: &mut egui::Ui, kicker: &str, title: &str, subtitle: Option<&str>) {
     section_title(ui, kicker);
     ui.add_space(1.0);
-    ui.label(RichText::new(title).size(24.0).strong().color(th().text));
+    ui.label(
+        RichText::new(title)
+            .size(24.0)
+            .strong()
+            .family(bold_family())
+            .color(th().text),
+    );
     if let Some(subtitle) = subtitle {
         ui.add_space(1.0);
         ui.label(RichText::new(subtitle).size(12.5).color(th().muted));
@@ -2424,7 +2527,13 @@ fn page_heading(ui: &mut egui::Ui, kicker: &str, title: &str, subtitle: Option<&
 }
 
 fn card_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(15.0).strong().color(th().text));
+    ui.label(
+        RichText::new(text)
+            .size(15.0)
+            .strong()
+            .family(bold_family())
+            .color(th().text),
+    );
 }
 
 fn field_label(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -2446,6 +2555,7 @@ fn slider_row(
                     RichText::new(value_label)
                         .size(12.0)
                         .strong()
+                        .family(bold_family())
                         .color(th().text),
                 );
             });
@@ -2492,7 +2602,13 @@ fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 4.0, color);
-                ui.label(RichText::new(label).size(12.5).strong().color(color));
+                ui.label(
+                    RichText::new(label)
+                        .size(12.5)
+                        .strong()
+                        .family(bold_family())
+                        .color(color),
+                );
             });
         });
 }
@@ -2815,35 +2931,17 @@ fn small_button(ui: &mut egui::Ui, label: &str) -> bool {
     ui.add(button).clicked()
 }
 
-/// Petit logo dessiné à la main : carré arrondi et symbole de diffusion.
-fn draw_logo(painter: &egui::Painter, rect: egui::Rect) {
-    painter.rect_filled(rect, CornerRadius::same(9), th().accent);
-    let origin = egui::pos2(
-        rect.left() + rect.width() * 0.30,
-        rect.bottom() - rect.height() * 0.25,
-    );
-    painter.circle_filled(origin, rect.width() * 0.065, th().accent_text);
-    for (radius, width) in [(0.30, 2.4), (0.50, 1.9), (0.70, 1.4)] {
-        let mut points = Vec::new();
-        for step in 0..=14 {
-            let angle = -std::f32::consts::FRAC_PI_2 * (step as f32 / 14.0);
-            points.push(egui::pos2(
-                origin.x + angle.cos() * rect.width() * radius,
-                origin.y + angle.sin() * rect.width() * radius,
-            ));
-        }
-        painter.add(egui::Shape::line(
-            points,
-            Stroke::new(
-                width,
-                Color32::from_rgba_unmultiplied(
-                    th().accent_text.r(),
-                    th().accent_text.g(),
-                    th().accent_text.b(),
-                    235,
-                ),
-            ),
-        ));
+/// Logo de l'application dans l'en-tête (image du produit).
+fn draw_logo(painter: &egui::Painter, rect: egui::Rect, texture: Option<&egui::TextureHandle>) {
+    if let Some(texture) = texture {
+        painter.image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(rect, CornerRadius::same(9), th().accent);
     }
 }
 
