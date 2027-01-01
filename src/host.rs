@@ -3,21 +3,60 @@
 
 use crate::audio::{self, AudioCaptureHandle, AudioStatus};
 use crate::capture::{self, CaptureConfig, CaptureStatus};
+use crate::control::{self, ControlEvent, InputSink};
 use crate::discovery;
 use crate::protocol::{
-    self, codes_equal, write_audio_packet, write_frame, write_server_hello, FrameHeader,
-    AUDIO_HEADER_LEN, PORT_RANGE, PROTOCOL_VERSION_ACK, PROTOCOL_VERSION_AUDIO, STATUS_BAD_CODE,
-    STATUS_OK,
+    self, codes_equal, tokens_equal, write_audio_packet, write_control_state, write_frame,
+    write_server_hello, write_server_hello_v4, write_server_hello_v5, ClientMessage, ControlState,
+    FrameHeader, AUDIO_HEADER_LEN, PORT_RANGE, PROTOCOL_VERSION_ACK, PROTOCOL_VERSION_AUDIO,
+    PROTOCOL_VERSION_CONTROL, PROTOCOL_VERSION_TRUST, STATUS_BAD_CODE, STATUS_BAD_TOKEN, STATUS_OK,
 };
-use std::collections::VecDeque;
+use crate::settings::{self, TrustedDevice};
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufReader, BufWriter, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone)]
+/// Mesures du contrôle à distance d'un partage.
+#[derive(Default)]
+pub struct ControlMetrics {
+    /// Date (ms depuis l'époque Unix) du dernier événement reçu d'un spectateur.
+    last_event_ms: AtomicU64,
+    injected: AtomicU64,
+    rejected: AtomicU64,
+}
+
+impl ControlMetrics {
+    fn mark_event(&self) {
+        self.last_event_ms.store(unix_millis(), Ordering::Relaxed);
+    }
+
+    fn is_active(&self) -> bool {
+        let last = self.last_event_ms.load(Ordering::Relaxed);
+        last > 0 && unix_millis().saturating_sub(last) < CONTROL_ACTIVE_WINDOW_MS
+    }
+}
+
+const CONTROL_ACTIVE_WINDOW_MS: u64 = 1500;
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct ControlRuntime {
+    sink: Arc<dyn InputSink>,
+    bounds: Arc<Mutex<CaptureStatus>>,
+    metrics: Arc<ControlMetrics>,
+}
+
+#[derive(Clone)]
 pub struct HostConfig {
     pub port: u16,
     pub code: u32,
@@ -25,6 +64,27 @@ pub struct HostConfig {
     pub capture: CaptureConfig,
     /// Partager l'audio du système avec les spectateurs du protocole v3.
     pub share_audio: bool,
+    /// Identifiant stable de cet hôte (retourné aux spectateurs en v4).
+    pub host_id: String,
+    /// Liste partagée avec l'interface des appareils déjà autorisés.
+    pub trusted_devices: Arc<Mutex<Vec<TrustedDevice>>>,
+    /// Enregistrer les nouveaux appairages dans le fichier de configuration.
+    pub persist_trust: bool,
+    /// Autoriser le contrôle à distance (souris et clavier, protocole v5).
+    pub remote_control: bool,
+    /// Backend d'injection personnalisé (tests). `None` = plateforme réelle.
+    pub input_sink: Option<Arc<dyn InputSink>>,
+}
+
+#[derive(Clone)]
+struct HostAuth {
+    code: u32,
+    device_name: String,
+    host_id: String,
+    trusted_devices: Arc<Mutex<Vec<TrustedDevice>>>,
+    persist_trust: bool,
+    control: Option<Arc<ControlRuntime>>,
+    control_metrics: Arc<ControlMetrics>,
 }
 
 /// Nombre maximal de paquets audio conservés pour les spectateurs
@@ -127,6 +187,9 @@ pub struct HostHandle {
     audio_capture: Option<AudioCaptureHandle>,
     listener_thread: Option<JoinHandle<()>>,
     discovery_thread: Option<JoinHandle<()>>,
+    remote_control_allowed: bool,
+    remote_control_reason: Option<String>,
+    control_metrics: Arc<ControlMetrics>,
 }
 
 impl HostHandle {
@@ -166,6 +229,41 @@ impl HostHandle {
             .as_ref()
             .map(AudioCaptureHandle::status)
             .unwrap_or(AudioStatus::Disabled)
+    }
+
+    /// Indique si ce partage autorise le contrôle à distance et si le système
+    /// permet effectivement l'injection d'entrées.
+    pub fn remote_control_allowed(&self) -> bool {
+        self.remote_control_allowed
+    }
+
+    /// Raison pour laquelle le contrôle est indisponible, si l'hôte l'a demandé
+    /// mais que la plateforme ne le permet pas (Wayland natif, XTEST absent...).
+    pub fn remote_control_reason(&self) -> Option<String> {
+        self.remote_control_reason.clone()
+    }
+
+    /// `true` si un spectateur a envoyé une entrée récemment.
+    pub fn remote_control_active(&self) -> bool {
+        self.control_metrics.is_active()
+    }
+
+    #[cfg(test)]
+    pub fn control_events_injected(&self) -> u64 {
+        self.control_metrics.injected.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn control_events_rejected(&self) -> u64 {
+        self.control_metrics.rejected.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn set_capture_bounds_for_test(&self, bounds: crate::capture::CaptureBounds) {
+        self.capture_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bounds = Some(bounds);
     }
 
     #[cfg(test)]
@@ -259,6 +357,38 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
     let stop = Arc::new(AtomicBool::new(false));
     let capture_status = Arc::new(Mutex::new(CaptureStatus::default()));
     let share_audio = config.share_audio;
+    let control_metrics = Arc::new(ControlMetrics::default());
+    // Le contrôle à distance n'est annoncé que si l'hôte l'a demandé et que
+    // l'injection d'entrées est réellement disponible sur cette plateforme.
+    let (control_runtime, remote_control_allowed, remote_control_reason) = if config.remote_control
+    {
+        let sink = config
+            .input_sink
+            .clone()
+            .unwrap_or_else(control::create_platform_sink);
+        if sink.available() {
+            (
+                Some(Arc::new(ControlRuntime {
+                    sink,
+                    bounds: capture_status.clone(),
+                    metrics: control_metrics.clone(),
+                })),
+                true,
+                None,
+            )
+        } else {
+            (
+                None,
+                false,
+                Some(
+                    sink.unavailable_reason()
+                        .unwrap_or_else(|| "Contrôle à distance indisponible.".to_string()),
+                ),
+            )
+        }
+    } else {
+        (None, false, None)
+    };
 
     let capture_thread = if with_capture {
         let hub_for_capture = hub.clone();
@@ -289,8 +419,18 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
     };
 
     // Répond aux recherches automatiques des spectateurs du réseau local.
+    let host_id = if config.host_id.trim().is_empty() {
+        protocol::random_host_id()
+    } else {
+        config.host_id.trim().to_string()
+    };
     let discovery_thread = if with_capture {
-        discovery::spawn_responder(bound_port, config.device_name.clone(), stop.clone())
+        discovery::spawn_responder(
+            bound_port,
+            config.device_name.clone(),
+            host_id.clone(),
+            stop.clone(),
+        )
     } else {
         None
     };
@@ -299,6 +439,15 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
     let stop_for_listener = stop.clone();
     let code = config.code;
     let device_name = config.device_name.clone();
+    let auth = HostAuth {
+        code,
+        device_name,
+        host_id,
+        trusted_devices: config.trusted_devices.clone(),
+        persist_trust: config.persist_trust,
+        control: control_runtime,
+        control_metrics: control_metrics.clone(),
+    };
     let listener_thread = thread::Builder::new()
         .name("aircast-host".to_string())
         .spawn(move || {
@@ -307,10 +456,10 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
                     Ok((stream, _addr)) => {
                         let hub = hub_for_listener.clone();
                         let stop = stop_for_listener.clone();
-                        let name = device_name.clone();
+                        let auth = auth.clone();
                         let _ = thread::Builder::new()
                             .name("aircast-client".to_string())
-                            .spawn(move || handle_client(stream, code, &name, hub, stop));
+                            .spawn(move || handle_client(stream, auth, hub, stop));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(50));
@@ -331,16 +480,13 @@ fn start_host_inner(config: HostConfig, with_capture: bool) -> Result<HostHandle
         audio_capture,
         listener_thread: Some(listener_thread),
         discovery_thread,
+        remote_control_allowed,
+        remote_control_reason,
+        control_metrics,
     })
 }
 
-fn handle_client(
-    stream: TcpStream,
-    code: u32,
-    device_name: &str,
-    hub: Arc<Hub>,
-    stop: Arc<AtomicBool>,
-) {
+fn handle_client(stream: TcpStream, auth: HostAuth, hub: Arc<Hub>, stop: Arc<AtomicBool>) {
     // Sous Windows, un socket accepté par un écouteur non bloquant hérite du
     // mode non bloquant (contrairement à Linux). On force donc le mode
     // bloquant : sinon les lectures et écritures échouent avec WouldBlock et
@@ -349,13 +495,26 @@ fn handle_client(
         return;
     }
     let _ = stream.set_nodelay(true);
-    let _ = serve_client(stream, code, device_name, hub, stop);
+    let _ = serve_client(stream, &auth, hub, stop);
+}
+
+fn clean_client_name(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(settings::MAX_DEVICE_NAME_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        "Appareil sans nom".to_string()
+    } else {
+        cleaned
+    }
 }
 
 fn serve_client(
     stream: TcpStream,
-    code: u32,
-    device_name: &str,
+    auth: &HostAuth,
     hub: Arc<Hub>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
@@ -367,14 +526,106 @@ fn serve_client(
     let mut reader = BufReader::new(reader_stream);
     let mut writer = BufWriter::new(stream);
 
-    let (version, client_code) = protocol::read_client_hello(&mut reader)?;
-    if !codes_equal(client_code, code) {
-        // Petit délai pour ralentir les tentatives de devinette du code.
-        thread::sleep(Duration::from_millis(350));
-        write_server_hello(&mut writer, STATUS_BAD_CODE, device_name)?;
-        return Ok(());
+    let hello = protocol::read_client_hello_info(&mut reader)?;
+    let version = hello.version;
+    if version >= PROTOCOL_VERSION_TRUST {
+        let (status, token) = match hello.token.as_deref() {
+            Some(token) => {
+                let mut guard = auth
+                    .trusted_devices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let matched = guard
+                    .iter()
+                    .position(|device| tokens_equal(&device.token, token));
+                match matched {
+                    Some(index) => {
+                        if guard[index].name.is_empty() || guard[index].name == "Appareil sans nom"
+                        {
+                            let name = clean_client_name(&hello.client_name);
+                            if !name.is_empty() && guard[index].name != name {
+                                guard[index].name = name;
+                                if auth.persist_trust {
+                                    let _ = settings::persist_trust(&auth.host_id, &guard);
+                                }
+                            }
+                        }
+                        (STATUS_OK, guard[index].token.clone())
+                    }
+                    None => (STATUS_BAD_TOKEN, String::new()),
+                }
+            }
+            None => {
+                if !codes_equal(hello.code, auth.code) {
+                    (STATUS_BAD_CODE, String::new())
+                } else {
+                    let token = protocol::random_token();
+                    let device = TrustedDevice {
+                        token: token.clone(),
+                        name: clean_client_name(&hello.client_name),
+                        added_at: settings::unix_now(),
+                    };
+                    let mut guard = auth
+                        .trusted_devices
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= settings::MAX_TRUSTED_DEVICES {
+                        guard.remove(0);
+                    }
+                    guard.push(device);
+                    if auth.persist_trust {
+                        let _ = settings::persist_trust(&auth.host_id, &guard);
+                    }
+                    (STATUS_OK, token)
+                }
+            }
+        };
+        if status != STATUS_OK {
+            // Petit délai pour ralentir les tentatives de devinette.
+            thread::sleep(Duration::from_millis(350));
+        }
+        let control_allowed = status == STATUS_OK && auth.control.is_some();
+        if version >= PROTOCOL_VERSION_CONTROL {
+            write_server_hello_v5(
+                &mut writer,
+                status,
+                &auth.device_name,
+                &auth.host_id,
+                if status == STATUS_OK { &token } else { "" },
+                control_allowed,
+            )?;
+        } else {
+            write_server_hello_v4(
+                &mut writer,
+                status,
+                &auth.device_name,
+                &auth.host_id,
+                if status == STATUS_OK { &token } else { "" },
+            )?;
+        }
+        if status != STATUS_OK {
+            return Ok(());
+        }
+        if version >= PROTOCOL_VERSION_CONTROL {
+            // État initial du contrôle : autorisé ou non, inactif.
+            write_control_state(
+                &mut writer,
+                ControlState {
+                    allowed: control_allowed,
+                    active: false,
+                },
+            )?;
+        }
+    } else {
+        let client_code = hello.code;
+        if !codes_equal(client_code, auth.code) {
+            // Petit délai pour ralentir les tentatives de devinette du code.
+            thread::sleep(Duration::from_millis(350));
+            write_server_hello(&mut writer, STATUS_BAD_CODE, &auth.device_name)?;
+            return Ok(());
+        }
+        write_server_hello(&mut writer, STATUS_OK, &auth.device_name)?;
     }
-    write_server_hello(&mut writer, STATUS_OK, device_name)?;
 
     let viewer = ViewerGuard::new(&hub);
     if version >= PROTOCOL_VERSION_AUDIO {
@@ -384,7 +635,20 @@ fn serve_client(
         reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(200)))?;
-        serve_client_v3(reader, writer, hub.clone(), stop, viewer.audio_start_seq())
+        if version >= PROTOCOL_VERSION_CONTROL {
+            serve_client_stream(
+                reader,
+                writer,
+                hub.clone(),
+                stop,
+                viewer.audio_start_seq(),
+                ClientReadMode::FramedV5,
+                auth.control.clone(),
+                auth.control_metrics.clone(),
+            )
+        } else {
+            serve_client_v3(reader, writer, hub.clone(), stop, viewer.audio_start_seq())
+        }
     } else if version >= PROTOCOL_VERSION_ACK {
         // Version 2 : lecture des accusés de réception avec un délai court
         // pour pouvoir s'arrêter proprement.
@@ -530,45 +794,255 @@ fn serve_client_acked(
 /// images intermédiaires), avec en plus les paquets audio PCM intercalés
 /// pendant l'attente de l'accusé de réception vidéo.
 fn serve_client_v3(
+    reader: BufReader<TcpStream>,
+    writer: BufWriter<TcpStream>,
+    hub: Arc<Hub>,
+    stop: Arc<AtomicBool>,
+    audio_start_seq: u64,
+) -> std::io::Result<()> {
+    serve_client_stream(
+        reader,
+        writer,
+        hub,
+        stop,
+        audio_start_seq,
+        ClientReadMode::RawAck,
+        None,
+        Arc::new(ControlMetrics::default()),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ClientReadMode {
+    RawAck,
+    FramedV5,
+}
+
+struct ControlInput {
+    tx: Option<Sender<ControlEvent>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ControlInput {
+    fn spawn(runtime: Arc<ControlRuntime>, stop: Arc<AtomicBool>) -> Self {
+        let (tx, rx) = mpsc::channel::<ControlEvent>();
+        let join = thread::Builder::new()
+            .name("aircast-input".to_string())
+            .spawn(move || {
+                // Mémorise les touches et boutons encore enfoncés pour tout
+                // relâcher à la déconnexion du spectateur (aucune touche
+                // bloquée sur le PC hôte).
+                let mut held_keys: HashSet<control::ControlKey> = HashSet::new();
+                let mut held_buttons: HashSet<control::MouseButton> = HashSet::new();
+                let inject = |event: ControlEvent| {
+                    let bounds = runtime
+                        .bounds
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .bounds;
+                    control::apply_control_event(runtime.sink.as_ref(), event, bounds);
+                    runtime.metrics.injected.fetch_add(1, Ordering::Relaxed);
+                };
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(event) => {
+                            match event {
+                                ControlEvent::Key { key, pressed } => {
+                                    if pressed {
+                                        held_keys.insert(key);
+                                    } else {
+                                        held_keys.remove(&key);
+                                    }
+                                }
+                                ControlEvent::MouseButton { button, pressed } => {
+                                    if pressed {
+                                        held_buttons.insert(button);
+                                    } else {
+                                        held_buttons.remove(&button);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            inject(event);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                for button in held_buttons {
+                    inject(ControlEvent::MouseButton {
+                        button,
+                        pressed: false,
+                    });
+                }
+                for key in held_keys {
+                    inject(ControlEvent::Key {
+                        key,
+                        pressed: false,
+                    });
+                }
+            })
+            .ok();
+        Self { tx: Some(tx), join }
+    }
+}
+
+fn read_raw_ack_stream(
+    reader: &mut BufReader<TcpStream>,
+    ack_seq: &AtomicU64,
+    hub: &Hub,
+    stop: &AtomicBool,
+    done: &AtomicBool,
+) {
+    let mut ack_buf = [0u8; protocol::ACK_LEN];
+    let mut filled = 0usize;
+    loop {
+        if stop.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
+            break;
+        }
+        match reader.read(&mut ack_buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => {
+                filled += read;
+                if filled == ack_buf.len() {
+                    let seq = u64::from_be_bytes(ack_buf);
+                    ack_seq.store(seq, Ordering::Relaxed);
+                    filled = 0;
+                    hub.changed.notify_all();
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Lit les messages encadrés v5 (accusés typés et événements de contrôle).
+/// Renvoie `false` en cas de violation du protocole (ou d'entrée refusée), ce
+/// qui ferme la connexion du spectateur.
+fn read_framed_stream(
+    reader: &mut BufReader<TcpStream>,
+    ack_seq: &AtomicU64,
+    hub: &Hub,
+    stop: &AtomicBool,
+    done: &AtomicBool,
+    control_tx: Option<&Sender<ControlEvent>>,
+    metrics: &ControlMetrics,
+) -> bool {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 512];
+    loop {
+        if stop.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
+            return true;
+        }
+        let read = match reader.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return true,
+        };
+        buf.extend_from_slice(&chunk[..read]);
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            match protocol::decode_client_message(&buf[offset..]) {
+                Ok(Some((message, len))) => {
+                    offset += len;
+                    match message {
+                        ClientMessage::Ack(seq) => {
+                            ack_seq.store(seq, Ordering::Relaxed);
+                            hub.changed.notify_all();
+                        }
+                        ClientMessage::Control(event) => match control_tx {
+                            Some(tx) => {
+                                metrics.mark_event();
+                                // Envoi non bloquant : le thread d'injection
+                                // traite l'entrée hors du chemin vidéo/ACK.
+                                let _ = tx.send(event);
+                            }
+                            None => {
+                                metrics.rejected.fetch_add(1, Ordering::Relaxed);
+                                return false;
+                            }
+                        },
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return false,
+            }
+        }
+        if offset > 0 {
+            buf.drain(..offset);
+        }
+    }
+}
+
+/// Protocoles v3/v4 (accusés bruts) et v5 (messages encadrés + contrôle à
+/// distance) : une seule trame vidéo en vol, saut des images intermédiaires,
+/// paquets audio intercalés et entrées de contrôle traitées hors du chemin
+/// critique par un thread dédié.
+#[allow(clippy::too_many_arguments)]
+fn serve_client_stream(
     mut reader: BufReader<TcpStream>,
     mut writer: BufWriter<TcpStream>,
     hub: Arc<Hub>,
     stop: Arc<AtomicBool>,
     audio_start_seq: u64,
+    mode: ClientReadMode,
+    control: Option<Arc<ControlRuntime>>,
+    metrics: Arc<ControlMetrics>,
 ) -> std::io::Result<()> {
     const ACK_TIMEOUT: Duration = Duration::from_secs(10);
     let ack_seq = Arc::new(AtomicU64::new(0));
     let done = Arc::new(AtomicBool::new(false));
+    let control_input = control.map(|runtime| ControlInput::spawn(runtime, stop.clone()));
+    let control_tx = control_input.as_ref().and_then(|input| input.tx.clone());
+    let control_allowed = control_input.is_some();
+
     let ack_reader = ack_seq.clone();
     let done_reader = done.clone();
     let hub_reader = hub.clone();
     let stop_reader = stop.clone();
+    let reader_metrics = metrics.clone();
     let reader_thread = thread::Builder::new()
         .name("aircast-client-ack".to_string())
         .spawn(move || {
-            let mut ack_buf = [0u8; protocol::ACK_LEN];
-            let mut filled = 0usize;
-            loop {
-                if stop_reader.load(Ordering::Relaxed) || done_reader.load(Ordering::Relaxed) {
-                    break;
+            match mode {
+                ClientReadMode::RawAck => {
+                    read_raw_ack_stream(
+                        &mut reader,
+                        &ack_reader,
+                        &hub_reader,
+                        &stop_reader,
+                        &done_reader,
+                    );
                 }
-                match reader.read(&mut ack_buf[filled..]) {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        filled += read;
-                        if filled == ack_buf.len() {
-                            let seq = u64::from_be_bytes(ack_buf);
-                            ack_reader.store(seq, Ordering::Relaxed);
-                            filled = 0;
-                            hub_reader.changed.notify_all();
-                        }
+                ClientReadMode::FramedV5 => {
+                    let clean = read_framed_stream(
+                        &mut reader,
+                        &ack_reader,
+                        &hub_reader,
+                        &stop_reader,
+                        &done_reader,
+                        control_tx.as_ref(),
+                        &reader_metrics,
+                    );
+                    if !clean {
+                        done_reader.store(true, Ordering::SeqCst);
                     }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(_) => break,
                 }
             }
             done_reader.store(true, Ordering::SeqCst);
@@ -579,9 +1053,23 @@ fn serve_client_v3(
         let mut last_video_seq: u64 = 0;
         let mut last_audio_seq: u64 = audio_start_seq;
         let mut frame_in_flight: Option<(u64, Instant)> = None;
+        let mut last_control_active = false;
         loop {
             if stop.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if control_allowed {
+                let active = metrics.is_active();
+                if active != last_control_active {
+                    last_control_active = active;
+                    write_control_state(
+                        &mut writer,
+                        ControlState {
+                            allowed: true,
+                            active,
+                        },
+                    )?;
+                }
             }
             let ack = ack_seq.load(Ordering::Relaxed);
             if let Some((seq, since)) = frame_in_flight {
@@ -657,6 +1145,12 @@ fn serve_client_v3(
     done.store(true, Ordering::SeqCst);
     hub.changed.notify_all();
     let _ = reader_thread.join();
+    if let Some(mut input) = control_input {
+        input.tx.take();
+        if let Some(join) = input.join.take() {
+            let _ = join.join();
+        }
+    }
     result
 }
 
@@ -665,7 +1159,9 @@ mod tests {
     use super::*;
     use crate::protocol::{
         read_audio_payload, read_frame_header, read_frame_payload, read_packet_header,
-        read_server_hello, write_ack, write_client_hello, write_client_hello_version, PacketHeader,
+        read_server_hello, read_server_hello_v4, read_server_hello_v5, write_ack, write_ack_v5,
+        write_client_hello, write_client_hello_code_v4, write_client_hello_code_v5,
+        write_client_hello_token_v4, write_client_hello_version, write_control_event, PacketHeader,
         AUDIO_PACKET_BYTES, PROTOCOL_VERSION_ACK, PROTOCOL_VERSION_AUDIO,
     };
 
@@ -683,6 +1179,11 @@ mod tests {
                 show_cursor: false,
             },
             share_audio: false,
+            host_id: "host-test".into(),
+            trusted_devices: Arc::new(Mutex::new(Vec::new())),
+            persist_trust: false,
+            remote_control: false,
+            input_sink: None,
         }
     }
 
@@ -1014,7 +1515,15 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("événement de connexion attendu");
         match first {
-            ViewerEvent::Connected { server_name } => assert_eq!(server_name, "PC de test"),
+            ViewerEvent::Connected {
+                server_name,
+                pairing,
+            } => {
+                assert_eq!(server_name, "PC de test");
+                let pairing = pairing.expect("appairage v4 attendu");
+                assert_eq!(pairing.host_id, "host-test");
+                assert!(!pairing.token.is_empty());
+            }
             other => panic!("événement inattendu : {other:?}"),
         }
         wait_for_viewers(&host, 1);
@@ -1063,6 +1572,90 @@ mod tests {
     }
 
     #[test]
+    fn host_v4_pairs_with_code_then_accepts_remembered_token() {
+        let config = test_config(123_456);
+        let trusted = config.trusted_devices.clone();
+        let mut host = start_host_inner(config, false).unwrap();
+        let port = host.port();
+
+        // Première connexion : code correct -> jeton remis et mémorisé.
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_code_v4(&mut writer, 123_456, "Portable Salon").unwrap();
+        let mut reader = BufReader::new(stream);
+        let hello = read_server_hello_v4(&mut reader).unwrap();
+        assert_eq!(hello.status, STATUS_OK);
+        assert_eq!(hello.server_name, "PC de test");
+        assert_eq!(hello.host_id, "host-test");
+        assert!(!hello.token.is_empty());
+        let token = hello.token.clone();
+        {
+            let devices = trusted.lock().unwrap();
+            assert_eq!(devices.len(), 1);
+            assert_eq!(devices[0].token, token);
+            assert_eq!(devices[0].name, "Portable Salon");
+        }
+        drop(reader);
+        host.stop();
+
+        // Redémarrage de l'hôte avec la même liste : le jeton suffit, sans code.
+        let mut config = test_config(999_999);
+        let shared_trust = Arc::new(Mutex::new(trusted.lock().unwrap().clone()));
+        config.trusted_devices = shared_trust.clone();
+        let mut host = start_host_inner(config, false).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_token_v4(&mut writer, &token, "Portable Salon").unwrap();
+        let mut reader = BufReader::new(stream);
+        let hello = read_server_hello_v4(&mut reader).unwrap();
+        assert_eq!(hello.status, STATUS_OK);
+        assert_eq!(hello.host_id, "host-test");
+        assert_eq!(hello.token, token);
+        wait_for_viewers(&host, 1);
+
+        // Révocation côté hôte : le même jeton est refusé.
+        shared_trust.lock().unwrap().clear();
+        drop(writer);
+        drop(reader);
+        wait_for_viewers(&host, 0);
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_token_v4(&mut writer, &token, "Portable Salon").unwrap();
+        let mut reader = BufReader::new(stream);
+        let hello = read_server_hello_v4(&mut reader).unwrap();
+        assert_eq!(hello.status, STATUS_BAD_TOKEN);
+        assert!(hello.token.is_empty());
+        host.stop();
+    }
+
+    #[test]
+    fn host_rejects_bad_code_in_v4() {
+        let mut host = start_host_inner(test_config(123_456), false).unwrap();
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_code_v4(&mut writer, 111_111, "Intrus").unwrap();
+        let mut reader = BufReader::new(stream);
+        let hello = read_server_hello_v4(&mut reader).unwrap();
+        assert_eq!(hello.status, STATUS_BAD_CODE);
+        assert_eq!(hello.host_id, "host-test");
+        assert!(hello.token.is_empty());
+        assert_eq!(host.viewers(), 0);
+        host.stop();
+    }
+
+    #[test]
     fn host_frees_port_after_stop() {
         let host = start_host_inner(test_config(111_111), false).unwrap();
         let port = host.port();
@@ -1080,5 +1673,355 @@ mod tests {
             assert_ne!(port, busy_port);
             assert!(port > busy_port && port <= busy_port + PORT_RANGE);
         }
+    }
+    struct RecordingSink {
+        events: Mutex<Vec<crate::control::InjectedEvent>>,
+        delay: Duration,
+    }
+
+    impl RecordingSink {
+        fn new(delay: Duration) -> Arc<Self> {
+            Arc::new(Self {
+                events: Mutex::new(Vec::new()),
+                delay,
+            })
+        }
+
+        fn snapshot(&self) -> Vec<crate::control::InjectedEvent> {
+            self.events.lock().unwrap().clone()
+        }
+
+        fn push(&self, event: crate::control::InjectedEvent) {
+            if !self.delay.is_zero() {
+                thread::sleep(self.delay);
+            }
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    impl InputSink for RecordingSink {
+        fn pointer_move(&self, x: i32, y: i32) {
+            self.push(crate::control::InjectedEvent::PointerMove { x, y });
+        }
+
+        fn mouse_button(&self, button: crate::control::MouseButton, pressed: bool) {
+            self.push(crate::control::InjectedEvent::MouseButton { button, pressed });
+        }
+
+        fn wheel(&self, dx: i16, dy: i16) {
+            self.push(crate::control::InjectedEvent::Wheel { dx, dy });
+        }
+
+        fn key(&self, key: crate::control::ControlKey, pressed: bool) {
+            self.push(crate::control::InjectedEvent::Key { key, pressed });
+        }
+    }
+
+    fn connect_v5(
+        host: &HostHandle,
+        code: u32,
+    ) -> (
+        BufReader<TcpStream>,
+        TcpStream,
+        crate::protocol::ServerHelloV5,
+        ControlState,
+    ) {
+        let stream = TcpStream::connect(("127.0.0.1", host.port())).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        write_client_hello_code_v5(&mut writer, code, "Portable test").unwrap();
+        let mut reader = BufReader::new(stream);
+        let hello = read_server_hello_v5(&mut reader).unwrap();
+        let state = match read_packet_header(&mut reader).unwrap() {
+            PacketHeader::ControlState(state) => state,
+            other => panic!("état de contrôle attendu, reçu : {other:?}"),
+        };
+        (reader, writer, hello, state)
+    }
+
+    fn wait_for_control_injected(host: &HostHandle, expected: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if host.control_events_injected() >= expected {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "événements injectés attendus : {expected}, obtenu : {}",
+            host.control_events_injected()
+        );
+    }
+
+    fn control_test_config(code: u32, allow: bool, sink: Arc<dyn InputSink>) -> HostConfig {
+        let mut config = test_config(code);
+        config.remote_control = allow;
+        config.input_sink = Some(sink);
+        config
+    }
+
+    #[test]
+    fn host_v5_control_disabled_rejects_and_injects_nothing() {
+        let sink = RecordingSink::new(Duration::ZERO);
+        let config = control_test_config(310_001, false, sink.clone());
+        let mut host = start_host_inner(config, false).unwrap();
+        assert!(!host.remote_control_allowed());
+
+        let (mut reader, mut writer, hello, state) = connect_v5(&host, 310_001);
+        assert_eq!(hello.status, STATUS_OK);
+        assert_eq!(hello.host_id, "host-test");
+        assert!(!hello.control_allowed);
+        assert!(!state.allowed);
+        assert!(!state.active);
+        wait_for_viewers(&host, 1);
+
+        // Un événement de contrôle reçu alors que l'hôte l'a désactivé est
+        // refusé : rien n'est injecté et la connexion est fermée.
+        write_control_event(&mut writer, ControlEvent::PointerMove { x: 1000, y: 2000 }).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline && host.control_events_rejected() == 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.control_events_rejected(), 1);
+        assert_eq!(host.control_events_injected(), 0);
+        assert!(sink.snapshot().is_empty());
+        assert!(!host.remote_control_active());
+        wait_for_viewers(&host, 0);
+        // La lecture suivante échoue ou renvoie EOF : la connexion est close.
+        let mut byte = [0u8; 1];
+        let _ = std::io::Read::read(&mut reader, &mut byte);
+        host.stop();
+    }
+
+    #[test]
+    fn host_v5_control_enabled_injects_events_with_capture_bounds() {
+        use crate::control::{ControlKey, InjectedEvent, MouseButton};
+
+        let sink = RecordingSink::new(Duration::ZERO);
+        let config = control_test_config(310_002, true, sink.clone());
+        let mut host = start_host_inner(config, false).unwrap();
+        assert!(host.remote_control_allowed());
+        host.set_capture_bounds_for_test(capture::CaptureBounds {
+            x: 100,
+            y: 50,
+            width: 1000,
+            height: 500,
+        });
+
+        let (mut reader, mut writer, hello, state) = connect_v5(&host, 310_002);
+        assert_eq!(hello.status, STATUS_OK);
+        assert!(hello.control_allowed);
+        assert!(state.allowed);
+        assert!(!state.active);
+        wait_for_viewers(&host, 1);
+
+        let events = [
+            ControlEvent::PointerMove { x: 0, y: 65_535 },
+            ControlEvent::PointerMove {
+                x: 32_768,
+                y: 32_768,
+            },
+            ControlEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            ControlEvent::Wheel { dx: 0, dy: 120 },
+            ControlEvent::Key {
+                key: ControlKey::A,
+                pressed: true,
+            },
+            ControlEvent::Key {
+                key: ControlKey::A,
+                pressed: false,
+            },
+            ControlEvent::MouseButton {
+                button: MouseButton::Left,
+                pressed: false,
+            },
+        ];
+        for event in events {
+            write_control_event(&mut writer, event).unwrap();
+        }
+        wait_for_control_injected(&host, 7);
+        assert!(host.remote_control_active());
+        assert_eq!(
+            sink.snapshot(),
+            vec![
+                InjectedEvent::PointerMove { x: 100, y: 549 },
+                InjectedEvent::PointerMove { x: 600, y: 300 },
+                InjectedEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: true,
+                },
+                InjectedEvent::Wheel { dx: 0, dy: 120 },
+                InjectedEvent::Key {
+                    key: ControlKey::A,
+                    pressed: true,
+                },
+                InjectedEvent::Key {
+                    key: ControlKey::A,
+                    pressed: false,
+                },
+                InjectedEvent::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                },
+            ]
+        );
+
+        // L'hôte signale au spectateur que le contrôle est actif.
+        match read_packet_header(&mut reader).unwrap() {
+            PacketHeader::ControlState(active) => {
+                assert!(active.allowed);
+                assert!(active.active);
+            }
+            other => panic!("état actif attendu, reçu : {other:?}"),
+        }
+
+        // Une touche encore enfoncée à la déconnexion est relâchée par l'hôte.
+        write_control_event(
+            &mut writer,
+            ControlEvent::Key {
+                key: ControlKey::B,
+                pressed: true,
+            },
+        )
+        .unwrap();
+        wait_for_control_injected(&host, 8);
+        drop(reader);
+        drop(writer);
+        wait_for_viewers(&host, 0);
+        wait_for_control_injected(&host, 9);
+        let all = sink.snapshot();
+        assert_eq!(
+            all.last(),
+            Some(&InjectedEvent::Key {
+                key: ControlKey::B,
+                pressed: false,
+            })
+        );
+        host.stop();
+    }
+
+    #[test]
+    fn host_v5_control_state_reports_activity_then_idle() {
+        let sink = RecordingSink::new(Duration::ZERO);
+        let config = control_test_config(310_003, true, sink);
+        let mut host = start_host_inner(config, false).unwrap();
+        let (mut reader, mut writer, _hello, state) = connect_v5(&host, 310_003);
+        assert!(state.allowed);
+        assert!(!state.active);
+        wait_for_viewers(&host, 1);
+
+        write_control_event(&mut writer, ControlEvent::Wheel { dx: 0, dy: 120 }).unwrap();
+        match read_packet_header(&mut reader).unwrap() {
+            PacketHeader::ControlState(active) => {
+                assert!(active.allowed);
+                assert!(active.active);
+            }
+            other => panic!("état actif attendu, reçu : {other:?}"),
+        }
+        let active_at = std::time::Instant::now();
+
+        // Sans nouvel événement, l'hôte repasse l'état à inactif après la
+        // fenêtre d'activité (1,5 s).
+        match read_packet_header(&mut reader).unwrap() {
+            PacketHeader::ControlState(idle) => {
+                assert!(idle.allowed);
+                assert!(!idle.active);
+            }
+            other => panic!("état inactif attendu, reçu : {other:?}"),
+        }
+        let inactive_after = active_at.elapsed();
+        assert!(
+            inactive_after >= Duration::from_millis(1000),
+            "état inactif trop précoce : {inactive_after:?}"
+        );
+        assert!(
+            inactive_after < Duration::from_secs(4),
+            "état inactif trop tardif : {inactive_after:?}"
+        );
+        host.stop();
+    }
+
+    #[test]
+    fn host_v5_control_does_not_block_video_or_ack_under_burst() {
+        let sink = RecordingSink::new(Duration::from_millis(25));
+        let config = control_test_config(310_004, true, sink.clone());
+        let mut host = start_host_inner(config, false).unwrap();
+        host.set_capture_bounds_for_test(capture::CaptureBounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
+        let (mut reader, mut writer, _hello, _state) = connect_v5(&host, 310_004);
+        wait_for_viewers(&host, 1);
+
+        let jpeg = vec![0xFF, 0xD8, 10, 20, 30, 0xFF, 0xD9];
+        let publish_and_read = |host: &HostHandle, reader: &mut BufReader<TcpStream>, seq: u64| {
+            host.hub.publish(Arc::new(StreamFrame {
+                width: 32,
+                height: 24,
+                seq,
+                jpeg: Arc::new(jpeg.clone()),
+            }));
+            loop {
+                match read_packet_header(reader).unwrap() {
+                    PacketHeader::Video(header) => {
+                        assert_eq!(header.seq, seq);
+                        let payload =
+                            read_frame_payload(reader, header.payload_len as usize).unwrap();
+                        assert_eq!(payload, jpeg);
+                        return;
+                    }
+                    // Les changements d'état du contrôle peuvent s'intercaler.
+                    PacketHeader::ControlState(_) => continue,
+                    PacketHeader::Audio(header) => panic!("paquet audio inattendu : {header:?}"),
+                }
+            }
+        };
+
+        let mut current_seq = 1u64;
+        publish_and_read(&host, &mut reader, current_seq);
+        let mut total_events = 0u64;
+        for _ in 0..3 {
+            // Accusé v5 suivi d'une rafale de 30 entrées de contrôle :
+            // l'injection lente (25 ms par événement) ne doit pas retarder
+            // la trame suivante ni le traitement de l'accusé.
+            write_ack_v5(&mut writer, current_seq).unwrap();
+            for i in 0..30u16 {
+                write_control_event(
+                    &mut writer,
+                    ControlEvent::PointerMove {
+                        x: i * 100,
+                        y: i * 100,
+                    },
+                )
+                .unwrap();
+                total_events += 1;
+            }
+            let next_seq = current_seq + 1;
+            let started = std::time::Instant::now();
+            publish_and_read(&host, &mut reader, next_seq);
+            let latency = started.elapsed();
+            assert!(
+                latency < Duration::from_millis(500),
+                "latence vidéo excessive sous rafale de contrôle : {latency:?}"
+            );
+            current_seq = next_seq;
+        }
+        write_ack_v5(&mut writer, current_seq).unwrap();
+        wait_for_control_injected(&host, total_events);
+        assert_eq!(sink.snapshot().len() as u64, total_events);
+        // Un nouvel événement après la longue injection marque le contrôle
+        // comme actif (la fenêtre d'activité se base sur la réception).
+        write_control_event(&mut writer, ControlEvent::Wheel { dx: 0, dy: 120 }).unwrap();
+        wait_for_control_injected(&host, total_events + 1);
+        assert!(host.remote_control_active());
+        assert_eq!(sink.snapshot().len() as u64, total_events + 1);
+        host.stop();
     }
 }

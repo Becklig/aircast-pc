@@ -3,6 +3,7 @@
 mod app;
 mod audio;
 mod capture;
+mod control;
 mod cursor;
 mod discovery;
 mod firewall;
@@ -17,7 +18,7 @@ mod viewer;
 use eframe::egui;
 use std::sync::Arc;
 
-const APP_NAME: &str = "AirCast PC";
+const APP_NAME: &str = "AirCast";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
@@ -117,6 +118,9 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        // En contrôle à distance, Ctrl+C/X/V doit être transmis au PC hôte
+        // et non interprété par le presse-papiers local.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
 

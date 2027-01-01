@@ -17,7 +17,7 @@ fn main() {
 
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.3".to_string());
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.4.4".to_string());
     let mut numbers = version
         .split('.')
         .map(|part| part.parse::<u16>().unwrap_or(0));
@@ -50,12 +50,12 @@ BEGIN
         BLOCK "040C04B0"
         BEGIN
             VALUE "CompanyName", "Becklig"
-            VALUE "FileDescription", "AirCast PC - Partage d'écran sur le réseau local"
+            VALUE "FileDescription", "AirCast - Partage d'écran sur le réseau local"
             VALUE "FileVersion", "{version}"
             VALUE "InternalName", "aircast-pc"
             VALUE "LegalCopyright", "MIT License - Becklig"
             VALUE "OriginalFilename", "aircast-pc.exe"
-            VALUE "ProductName", "AirCast PC"
+            VALUE "ProductName", "AirCast"
             VALUE "ProductVersion", "{version}"
         END
     END

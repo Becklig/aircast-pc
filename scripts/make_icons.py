@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Génère les icônes d'AirCast PC (PNG, ICO) depuis le logo source.
+"""Génère les icônes d'AirCast (PNG, ICO) depuis le logo source.
 
 Le logo source est `assets/logo-source.png` (carré arrondi sur fond
 transparent). Le script le recadre sur son contenu, ajoute une petite marge

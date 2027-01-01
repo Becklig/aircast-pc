@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Construit les paquets de release d'AirCast PC dans dist/.
+# Construit les paquets de release d'AirCast dans dist/.
 #
 # Variables facultatives :
 #   VERSION        version (par défaut : celle de Cargo.toml)
@@ -110,7 +110,7 @@ if [[ "$BUILD_LINUX" -eq 1 ]]; then
             # extrait (AppRun), APPIMAGE_EXTRACT_AND_RUN n'est pas nécessaire.
             if ARCH=x86_64 NO_STRIP=1 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" \
                 --no-appstream "$APPDIR" \
-                "$DIST/AirCast-PC-${VERSION}-Linux-x86_64.AppImage"; then
+                "$DIST/AirCast-${VERSION}-Linux-x86_64.AppImage"; then
                 :
             else
                 warn "La construction de l'AppImage a échoué."
@@ -139,14 +139,14 @@ if [[ "$BUILD_WINDOWS" -eq 1 ]]; then
         WIN_EXE="$ROOT/target/x86_64-pc-windows-gnu/release/aircast-pc.exe"
         [[ -f "$WIN_EXE" ]] || { echo "Exécutable Windows introuvable : $WIN_EXE" >&2; exit 1; }
 
-        cp "$WIN_EXE" "$DIST/AirCast-PC-${VERSION}-Windows-x64-portable.exe"
+        cp "$WIN_EXE" "$DIST/AirCast-${VERSION}-Windows-x64-portable.exe"
 
         if command -v "$MAKENSIS" >/dev/null 2>&1; then
             say "Construction de l'installateur Windows (NSIS)"
             "$MAKENSIS" -V2 \
                 "-DROOT=$ROOT" \
                 "-DVERSION=$VERSION" \
-                "-DOUTFILE=$DIST/AirCast-PC-${VERSION}-Windows-x64-Setup.exe" \
+                "-DOUTFILE=$DIST/AirCast-${VERSION}-Windows-x64-Setup.exe" \
                 "$ROOT/packaging/windows/installer.nsi"
         else
             warn "makensis introuvable (MAKENSIS=$MAKENSIS) : installateur Windows non construit."

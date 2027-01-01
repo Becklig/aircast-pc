@@ -46,6 +46,24 @@ pub fn local_ipv4_addresses() -> Vec<String> {
     result
 }
 
+/// Nom effectif de l'appareil : nom personnalisé s'il est renseigné, sinon
+/// nom du système. Toujours limité à 48 caractères pour la découverte et le
+/// protocole.
+pub fn resolve_device_name(custom: &str) -> String {
+    let cleaned: String = custom
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(48)
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        device_name()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 pub fn device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
@@ -91,5 +109,7 @@ mod tests {
         assert_eq!(truncate_name("  salon  ", 10), "salon");
         assert_eq!(truncate_name("abcdefghijkl", 5), "abcde");
         assert!(!device_name().is_empty());
+        assert_eq!(resolve_device_name("  Salon  "), "Salon");
+        assert_eq!(resolve_device_name("   "), device_name());
     }
 }

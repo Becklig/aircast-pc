@@ -79,12 +79,42 @@ pub enum CaptureState {
     Stopped,
 }
 
+/// Zone capturée en coordonnées écran (coin supérieur gauche, dimensions).
+/// Sert à convertir les coordonnées normalisées du contrôle à distance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CaptureBounds {
+    /// Convertit une position normalisée (0..=65535) en pixels écran.
+    pub fn map_normalized(&self, nx: u16, ny: u16) -> (i32, i32) {
+        (
+            map_axis(nx, self.x, self.width),
+            map_axis(ny, self.y, self.height),
+        )
+    }
+}
+
+fn map_axis(normalized: u16, start: i32, len: u32) -> i32 {
+    if len <= 1 {
+        return start;
+    }
+    let offset = (normalized as i64 * (len as i64 - 1) + 32_767) / 65_535;
+    start.saturating_add(offset as i32)
+}
+
 #[derive(Debug, Clone)]
 pub struct CaptureStatus {
     pub state: CaptureState,
     pub fps: f32,
     pub kbps: f32,
     pub frames: u64,
+    /// Dernière zone capturée connue (origine et taille source).
+    pub bounds: Option<CaptureBounds>,
 }
 
 impl Default for CaptureStatus {
@@ -94,6 +124,7 @@ impl Default for CaptureStatus {
             fps: 0.0,
             kbps: 0.0,
             frames: 0,
+            bounds: None,
         }
     }
 }
@@ -312,6 +343,7 @@ where
     window_bytes: u64,
     total_frames: u64,
     running_size: Option<(u32, u32)>,
+    last_bounds: Option<CaptureBounds>,
     first_announced: bool,
 }
 
@@ -337,6 +369,7 @@ where
             window_bytes: 0,
             total_frames: 0,
             running_size: None,
+            last_bounds: None,
             first_announced: false,
         }
     }
@@ -356,6 +389,17 @@ where
         if raw.len() != expected {
             self.update_stats();
             return Ok(());
+        }
+        let bounds = CaptureBounds {
+            x: origin.0,
+            y: origin.1,
+            width,
+            height,
+        };
+        if self.last_bounds != Some(bounds) {
+            self.last_bounds = Some(bounds);
+            let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            guard.bounds = Some(bounds);
         }
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.composite(raw, width, height, origin);
@@ -705,5 +749,67 @@ mod tests {
         // Une taille incohérente est ignorée sans erreur.
         let mut bad = vec![0u8; 10];
         pipeline.process(&mut bad, 32, 24, (0, 0)).unwrap();
+    }
+
+    #[test]
+    fn bounds_map_normalized_coordinates_to_screen_pixels() {
+        let bounds = CaptureBounds {
+            x: -1920,
+            y: 100,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(bounds.map_normalized(0, 0), (-1920, 100));
+        assert_eq!(bounds.map_normalized(65_535, 65_535), (-1, 1179));
+        assert_eq!(bounds.map_normalized(32_768, 32_768), (-960, 640));
+        let single = CaptureBounds {
+            x: 10,
+            y: 20,
+            width: 1,
+            height: 0,
+        };
+        assert_eq!(single.map_normalized(65_535, 65_535), (10, 20));
+    }
+
+    #[test]
+    fn pipeline_publishes_capture_bounds_even_for_unchanged_frames() {
+        let config = CaptureConfig {
+            monitor_id: None,
+            window_id: None,
+            fps: 30,
+            quality: 70,
+            max_width: 0,
+            show_cursor: false,
+        };
+        let status = Mutex::new(CaptureStatus::default());
+        let frames = Mutex::new(Vec::<u64>::new());
+        let on_frame = |seq: u64, _w: u32, _h: u32, _jpeg: Vec<u8>| {
+            frames.lock().unwrap().push(seq);
+        };
+        let mut pipeline = FramePipeline::new(&config, &status, &on_frame);
+        let mut raw = sample_rgba(16, 8);
+        pipeline.process(&mut raw, 16, 8, (100, 40)).unwrap();
+        assert_eq!(
+            status.lock().unwrap().bounds,
+            Some(CaptureBounds {
+                x: 100,
+                y: 40,
+                width: 16,
+                height: 8
+            })
+        );
+        // L'image ne change pas mais la fenêtre s'est déplacée : la zone est
+        // mise à jour pour que le contrôle à distance reste aligné.
+        pipeline.process(&mut raw, 16, 8, (250, 60)).unwrap();
+        assert_eq!(
+            status.lock().unwrap().bounds,
+            Some(CaptureBounds {
+                x: 250,
+                y: 60,
+                width: 16,
+                height: 8
+            })
+        );
+        assert_eq!(*frames.lock().unwrap(), vec![1]);
     }
 }

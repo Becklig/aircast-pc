@@ -3,7 +3,7 @@
 //! Sous Windows, le pare-feu Defender bloque par défaut les connexions
 //! entrantes vers un programme inconnu. Un spectateur peut donc se connecter
 //! à un hôte Linux (aucune règle entrante n'est nécessaire côté Windows),
-//! alors que l'inverse échoue tant qu'AirCast PC n'a pas été autorisé.
+//! alors que l'inverse échoue tant qu'AirCast n'a pas été autorisé.
 //!
 //! Au démarrage du partage, on vérifie la présence des règles d'entrée TCP
 //! (flux vidéo/audio) et UDP (découverte). Si elles manquent, une demande
@@ -146,7 +146,7 @@ mod imp {
             .map_err(|e| format!("Impossible de demander l'autorisation du pare-feu : {e}"))?;
         if !status.success() {
             return Err(
-                "Autorisation du pare-feu Windows refusée ou annulée. Autorisez AirCast PC dans le pare-feu Windows (réseaux privés et publics), puis réessayez."
+                "Autorisation du pare-feu Windows refusée ou annulée. Autorisez AirCast dans le pare-feu Windows (réseaux privés et publics), puis réessayez."
                     .to_string(),
             );
         }
@@ -158,7 +158,7 @@ mod imp {
             std::thread::sleep(Duration::from_millis(100));
         }
         Err(
-            "Le pare-feu Windows n'a pas pu être configuré automatiquement. Ajoutez une règle d'entrée TCP pour AirCast PC (ports 47800 à 47804) et UDP 47801, puis réessayez."
+            "Le pare-feu Windows n'a pas pu être configuré automatiquement. Ajoutez une règle d'entrée TCP pour AirCast (ports 47800 à 47804) et UDP 47801, puis réessayez."
                 .to_string(),
         )
     }

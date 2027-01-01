@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=AirCast PC
+Name=AirCast
 GenericName=Partage d'écran local
 Comment=Partager ou regarder un écran sur le réseau local
 Exec=aircast-pc

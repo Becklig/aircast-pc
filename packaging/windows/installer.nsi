@@ -1,4 +1,4 @@
-; Installateur NSIS d'AirCast PC (Windows x64).
+; Installateur NSIS d'AirCast (Windows x64).
 ; Définitions attendues : ROOT, VERSION, OUTFILE.
 Unicode true
 !include "MUI2.nsh"
@@ -8,13 +8,13 @@ Unicode true
   !define ROOT "."
 !endif
 !ifndef VERSION
-  !define VERSION "1.4.3"
+  !define VERSION "1.4.4"
 !endif
 !ifndef OUTFILE
-  !define OUTFILE "${ROOT}/dist/AirCast-PC-${VERSION}-Windows-x64-Setup.exe"
+  !define OUTFILE "${ROOT}/dist/AirCast-${VERSION}-Windows-x64-Setup.exe"
 !endif
 
-!define APP_NAME "AirCast PC"
+!define APP_NAME "AirCast"
 !define APP_PUBLISHER "Becklig"
 !define APP_EXE "aircast-pc.exe"
 !define APP_ID "AirCastPC"
@@ -26,7 +26,7 @@ InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "Software\${APP_ID}" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-BrandingText "AirCast PC - Partage d'écran local"
+BrandingText "AirCast - Partage d'écran local"
 
 !define MUI_ICON "${ROOT}/assets/icon.ico"
 !define MUI_UNICON "${ROOT}/assets/icon.ico"
@@ -46,11 +46,17 @@ BrandingText "AirCast PC - Partage d'écran local"
 
 !insertmacro MUI_LANGUAGE "French"
 
-Section "AirCast PC" SecMain
+Section "AirCast" SecMain
   SetOutPath "$INSTDIR"
   File "${ROOT}/target/x86_64-pc-windows-gnu/release/aircast-pc.exe"
   File "/oname=LISEZMOI.txt" "${ROOT}/packaging/windows/LISEZMOI.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+
+  ; Supprime les raccourcis créés par les versions <= 1.4.3 (ancien nom affiché).
+  Delete "$SMPROGRAMS\AirCast PC\AirCast PC.lnk"
+  Delete "$SMPROGRAMS\AirCast PC\Désinstaller AirCast PC.lnk"
+  RMDir "$SMPROGRAMS\AirCast PC"
+  Delete "$DESKTOP\AirCast PC.lnk"
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0

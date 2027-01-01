@@ -1,4 +1,4 @@
-//! Découverte automatique des hôtes AirCast PC sur le réseau local.
+//! Découverte automatique des hôtes AirCast sur le réseau local.
 //!
 //! L'hôte écoute les requêtes UDP sur `DISCOVERY_PORT` et répond avec son nom
 //! et son port TCP. Le spectateur diffuse une requête à intervalle régulier et
@@ -6,6 +6,7 @@
 //! la découverte est facultative, la saisie manuelle de l'adresse reste
 //! toujours possible (et reste le seul moyen de joindre un hôte 1.1.0).
 
+use serde_json::Value;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,8 @@ pub struct DiscoveredHost {
     pub name: String,
     pub ip: Ipv4Addr,
     pub port: u16,
+    /// Identifiant stable de l'hôte (absent pour les versions antérieures à 1.4.4).
+    pub host_id: Option<String>,
 }
 
 impl DiscoveredHost {
@@ -45,12 +48,23 @@ fn truncate_name(name: &str, max_chars: usize) -> String {
 }
 
 /// Construit une réponse d'hôte (préfixe magique + JSON).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn encode_advertisement(name: &str, port: u16) -> Vec<u8> {
-    let json = serde_json::json!({
+    encode_advertisement_with_id(name, port, None)
+}
+
+/// Construit une réponse d'hôte en incluant son identifiant stable s'il existe.
+pub fn encode_advertisement_with_id(name: &str, port: u16, host_id: Option<&str>) -> Vec<u8> {
+    let mut value = serde_json::json!({
         "name": truncate_name(name, 48),
         "port": port,
-    })
-    .to_string();
+    });
+    if let Some(host_id) = host_id.map(str::trim).filter(|id| !id.is_empty()) {
+        if host_id.len() <= 64 && host_id.bytes().all(|b| b.is_ascii_graphic()) {
+            value["id"] = serde_json::Value::String(host_id.to_string());
+        }
+    }
+    let json = value.to_string();
     let mut packet = Vec::with_capacity(RESPONSE_PREFIX.len() + json.len());
     packet.extend_from_slice(RESPONSE_PREFIX);
     packet.extend_from_slice(json.as_bytes());
@@ -72,10 +86,16 @@ pub fn decode_advertisement(data: &[u8], from: Ipv4Addr) -> Option<DiscoveredHos
     } else {
         name
     };
+    let host_id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_string);
     Some(DiscoveredHost {
         name,
         ip: from,
         port: port as u16,
+        host_id,
     })
 }
 
@@ -88,20 +108,30 @@ fn is_query(data: &[u8]) -> bool {
 pub fn spawn_responder(
     tcp_port: u16,
     device_name: String,
+    host_id: String,
     stop: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     let socket = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).ok()?;
-    spawn_responder_on(socket, tcp_port, device_name, stop)
+    spawn_responder_on(socket, tcp_port, device_name, host_id, stop)
 }
 
 fn spawn_responder_on(
     socket: UdpSocket,
     tcp_port: u16,
     device_name: String,
+    host_id: String,
     stop: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
-    let advertisement = encode_advertisement(&device_name, tcp_port);
+    let advertisement = encode_advertisement_with_id(
+        &device_name,
+        tcp_port,
+        if host_id.trim().is_empty() {
+            None
+        } else {
+            Some(host_id.as_str())
+        },
+    );
     thread::Builder::new()
         .name("aircast-discovery-responder".to_string())
         .spawn(move || {
@@ -274,6 +304,14 @@ mod tests {
         assert_eq!(host.port, 47802);
         assert_eq!(host.ip, Ipv4Addr::new(192, 168, 1, 24));
         assert_eq!(host.address(), "192.168.1.24:47802");
+        assert_eq!(host.host_id, None);
+    }
+
+    #[test]
+    fn advertisement_includes_host_id() {
+        let packet = encode_advertisement_with_id("PC Salon", 47802, Some("host-abc"));
+        let host = decode_advertisement(&packet, Ipv4Addr::LOCALHOST).unwrap();
+        assert_eq!(host.host_id.as_deref(), Some("host-abc"));
     }
 
     #[test]
@@ -292,9 +330,14 @@ mod tests {
         let responder_socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         let responder_addr = responder_socket.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let handle =
-            spawn_responder_on(responder_socket, 47800, "PC Test".to_string(), stop.clone())
-                .unwrap();
+        let handle = spawn_responder_on(
+            responder_socket,
+            47800,
+            "PC Test".to_string(),
+            "host-test".to_string(),
+            stop.clone(),
+        )
+        .unwrap();
 
         let client = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         client
@@ -306,6 +349,7 @@ mod tests {
         let host = decode_advertisement(&buffer[..len], Ipv4Addr::LOCALHOST).unwrap();
         assert_eq!(host.name, "PC Test");
         assert_eq!(host.port, 47800);
+        assert_eq!(host.host_id.as_deref(), Some("host-test"));
 
         stop.store(true, Ordering::SeqCst);
         handle.join().unwrap();

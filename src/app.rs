@@ -1,20 +1,24 @@
-//! Interface graphique (egui / eframe) d'AirCast PC.
+//! Interface graphique (egui / eframe) d'AirCast.
 
 use crate::audio::AudioStatus;
 use crate::capture::{self, CaptureConfig, CaptureState, CaptureStatus, MonitorInfo, WindowInfo};
+use crate::control::{ControlEvent, ControlKey, MouseButton, WHEEL_DETENT};
 use crate::discovery::{self, DiscoveredHost, DiscoveryHandle};
 use crate::host::{start_host, HostConfig, HostHandle};
 use crate::net;
 use crate::protocol::{display_code, parse_code, random_code};
-use crate::settings::{self, Settings};
+use crate::settings::{self, RememberedHost, Settings, TrustedDevice};
 use crate::theme::{self, Theme};
 use crate::update::{self, CheckOutcome, InstallOutcome, ReleaseInfo, UpdateMsg};
-use crate::viewer::{connect_viewer, resolve_address, ViewerEvent, ViewerHandle};
+use crate::viewer::{
+    connect_viewer_with_auth, resolve_address, ViewerAuth, ViewerEvent, ViewerHandle,
+};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, Stroke, Vec2,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{mpsc::Receiver, Arc};
+use std::sync::{mpsc::Receiver, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn th() -> Theme {
@@ -76,6 +80,9 @@ struct HostViewInfo {
     frames_sent: u64,
     bytes_sent: u64,
     audio_status: AudioStatus,
+    control_allowed: bool,
+    control_reason: Option<String>,
+    control_active: bool,
 }
 
 pub struct AirCastApp {
@@ -94,6 +101,7 @@ pub struct AirCastApp {
     max_width: u32,
     show_cursor: bool,
     share_audio: bool,
+    remote_control: bool,
     port: u16,
     code: u32,
     host: Option<HostHandle>,
@@ -110,10 +118,23 @@ pub struct AirCastApp {
     viewer_code: String,
     viewer: Option<ViewerHandle>,
     viewer_status: ViewerStatus,
+    /// Adresse canonique de la connexion spectateur en cours.
+    viewer_target: Option<String>,
     texture: Option<egui::TextureHandle>,
     texture_size: [usize; 2],
     logo_texture: Option<egui::TextureHandle>,
     fullscreen: bool,
+    /// Le spectateur a activé l'envoi de la souris et du clavier à l'hôte.
+    control_engaged: bool,
+    control_keys_down: HashSet<ControlKey>,
+    control_buttons_down: HashSet<MouseButton>,
+    control_wheel_accum: Vec2,
+    /// Zone d'affichage réelle de la vidéo au dernier rendu (pour normaliser
+    /// les coordonnées du pointeur).
+    control_video_rect: Option<egui::Rect>,
+    /// Zones de l'interface superposées à la vidéo (boutons de plein écran)
+    /// dont les clics ne doivent pas être transmis à l'hôte.
+    control_exclusions: Vec<egui::Rect>,
     focus_code: bool,
     // Statistiques de réception
     rx_window_start: Instant,
@@ -133,6 +154,14 @@ pub struct AirCastApp {
     settings_saved_at: Option<Instant>,
     settings_error: Option<String>,
     theme_id: String,
+    /// Nom personnalisé de l'appareil hôte (vide = nom système).
+    device_name: String,
+    /// Identifiant stable de cet appareil en tant qu'hôte.
+    host_id: String,
+    /// Liste des appareils autorisés, partagée avec le serveur de partage.
+    trusted_devices: Arc<Mutex<Vec<TrustedDevice>>>,
+    /// Hôtes mémorisés par ce PC pour se reconnecter sans code.
+    remembered_hosts: Vec<RememberedHost>,
     // Mises à jour
     update_state: UpdateState,
     update_rx: Option<Receiver<UpdateMsg>>,
@@ -168,6 +197,7 @@ impl AirCastApp {
             max_width: loaded.max_width,
             show_cursor: loaded.show_cursor,
             share_audio: loaded.share_audio,
+            remote_control: loaded.remote_control,
             port: loaded.port,
             code: random_code(),
             host: None,
@@ -186,10 +216,17 @@ impl AirCastApp {
             viewer_code: String::new(),
             viewer: None,
             viewer_status: ViewerStatus::Idle,
+            viewer_target: None,
             texture: None,
             texture_size: [0, 0],
             logo_texture,
             fullscreen: false,
+            control_engaged: false,
+            control_keys_down: HashSet::new(),
+            control_buttons_down: HashSet::new(),
+            control_wheel_accum: Vec2::ZERO,
+            control_video_rect: None,
+            control_exclusions: Vec::new(),
             focus_code: false,
             rx_window_start: Instant::now(),
             rx_window_frames: 0,
@@ -210,6 +247,14 @@ impl AirCastApp {
             settings_saved_at: None,
             settings_error: None,
             theme_id: loaded.theme.clone(),
+            device_name: loaded.device_name.clone(),
+            host_id: if loaded.host_id.is_empty() {
+                crate::protocol::random_host_id()
+            } else {
+                loaded.host_id.clone()
+            },
+            trusted_devices: Arc::new(Mutex::new(loaded.trusted_devices.clone())),
+            remembered_hosts: loaded.remembered_hosts.clone(),
             update_state: UpdateState::Idle,
             update_rx: None,
             update_generation: 0,
@@ -219,6 +264,11 @@ impl AirCastApp {
         };
         app.refresh_monitors();
         app.refresh_windows();
+        // Persiste immédiatement l'identifiant d'hôte généré au premier
+        // lancement pour que les appareils mémorisés restent reconnus.
+        if !cfg!(test) && loaded.host_id.is_empty() {
+            let _ = app.current_settings().save();
+        }
         // Vérification silencieuse au démarrage : le bandeau signale une
         // éventuelle nouvelle version sans interrompre l'utilisateur.
         if !cfg!(test) && app.check_updates_on_start {
@@ -234,9 +284,18 @@ impl AirCastApp {
             max_width: self.max_width,
             show_cursor: self.show_cursor,
             share_audio: self.share_audio,
+            remote_control: self.remote_control,
             port: self.port,
             check_updates_on_start: self.check_updates_on_start,
             theme: self.theme_id.clone(),
+            device_name: settings::sanitize_device_name(&self.device_name),
+            host_id: self.host_id.clone(),
+            trusted_devices: self
+                .trusted_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            remembered_hosts: self.remembered_hosts.clone(),
         }
     }
 
@@ -261,9 +320,11 @@ impl AirCastApp {
         self.max_width = defaults.max_width;
         self.show_cursor = defaults.show_cursor;
         self.share_audio = defaults.share_audio;
+        self.remote_control = defaults.remote_control;
         self.port = defaults.port;
         self.check_updates_on_start = defaults.check_updates_on_start;
         self.theme_id = defaults.theme.clone();
+        self.device_name = defaults.device_name;
         theme::set_active(theme::by_id(&self.theme_id));
         setup_style(&self.ctx_handle);
         self.ctx_handle.request_repaint();
@@ -347,7 +408,7 @@ impl AirCastApp {
         let config = HostConfig {
             port: self.port,
             code: self.code,
-            device_name: net::device_name(),
+            device_name: net::resolve_device_name(&self.device_name),
             capture: CaptureConfig {
                 monitor_id: if window_id.is_some() {
                     None
@@ -361,6 +422,11 @@ impl AirCastApp {
                 show_cursor: self.show_cursor,
             },
             share_audio: self.share_audio,
+            host_id: self.host_id.clone(),
+            remote_control: self.remote_control,
+            input_sink: None,
+            trusted_devices: self.trusted_devices.clone(),
+            persist_trust: !cfg!(test),
         };
         match start_host(config) {
             Ok(host) => {
@@ -441,6 +507,20 @@ impl AirCastApp {
             );
             return;
         };
+        self.begin_viewer(ViewerAuth::Code(code));
+    }
+
+    fn start_remembered_viewer(&mut self, remembered: &RememberedHost) {
+        if self.address.trim().is_empty() {
+            self.address = remembered.address.clone();
+        }
+        self.begin_viewer(ViewerAuth::Token {
+            host_id: remembered.host_id.clone(),
+            token: remembered.token.clone(),
+        });
+    }
+
+    fn begin_viewer(&mut self, auth: ViewerAuth) {
         let address = match resolve_address(&self.address) {
             Ok(address) => address,
             Err(error) => {
@@ -448,20 +528,147 @@ impl AirCastApp {
                 return;
             }
         };
+        self.disengage_control();
+        self.reset_control_state();
         self.viewer = None;
         self.texture = None;
         self.texture_size = [0, 0];
         self.viewer_status = ViewerStatus::Connecting;
+        self.viewer_target = Some(address.to_string());
         self.reset_rx_stats();
         let ctx = self.ctx_handle.clone();
-        self.viewer = Some(connect_viewer(address, code, move || ctx.request_repaint()));
+        let client_name = net::device_name();
+        self.viewer = Some(connect_viewer_with_auth(
+            address,
+            auth,
+            &client_name,
+            move || ctx.request_repaint(),
+        ));
+    }
+
+    fn remembered_for_discovered(&self, host: &DiscoveredHost) -> Option<RememberedHost> {
+        if let Some(host_id) = &host.host_id {
+            if let Some(found) = self
+                .remembered_hosts
+                .iter()
+                .find(|remembered| remembered.host_id == *host_id)
+            {
+                return Some(found.clone());
+            }
+        }
+        let address = host.address();
+        self.remembered_hosts
+            .iter()
+            .find(|remembered| remembered.address == address)
+            .cloned()
+    }
+
+    fn remembered_for_input(&self, input: &str) -> Option<RememberedHost> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(host) = self
+            .discovered_hosts
+            .iter()
+            .find(|host| host.address() == trimmed)
+        {
+            if let Some(found) = self.remembered_for_discovered(host) {
+                return Some(found);
+            }
+        }
+        if let Ok(address) = resolve_address(trimmed) {
+            let canonical = address.to_string();
+            if let Some(found) = self
+                .remembered_hosts
+                .iter()
+                .find(|remembered| remembered.address == canonical || remembered.address == trimmed)
+            {
+                return Some(found.clone());
+            }
+            if let Some(host) = self
+                .discovered_hosts
+                .iter()
+                .find(|host| host.address() == canonical)
+            {
+                return self.remembered_for_discovered(host);
+            }
+        }
+        self.remembered_hosts
+            .iter()
+            .find(|remembered| remembered.address == trimmed)
+            .cloned()
+    }
+
+    fn persist_settings_background(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        if let Err(message) = self.current_settings().save() {
+            self.settings_error = Some(message);
+        }
+    }
+
+    fn remember_host(&mut self, pairing: crate::viewer::ViewerPairing, address: Option<String>) {
+        if pairing.host_id.is_empty() || pairing.token.is_empty() {
+            return;
+        }
+        let name = if pairing.host_name.trim().is_empty() {
+            "PC AirCast".to_string()
+        } else {
+            settings::sanitize_device_name(&pairing.host_name)
+        };
+        if let Some(existing) = self
+            .remembered_hosts
+            .iter_mut()
+            .find(|host| host.host_id == pairing.host_id)
+        {
+            existing.name = name;
+            if let Some(address) = address.filter(|value| !value.is_empty()) {
+                existing.address = address;
+            }
+            existing.token = pairing.token;
+        } else {
+            self.remembered_hosts.insert(
+                0,
+                RememberedHost {
+                    host_id: pairing.host_id,
+                    name,
+                    address: address.unwrap_or_default(),
+                    token: pairing.token,
+                },
+            );
+            self.remembered_hosts
+                .truncate(settings::MAX_REMEMBERED_HOSTS);
+        }
+        self.persist_settings_background();
+    }
+
+    fn persist_trust_list(&mut self) {
+        let devices = self
+            .trusted_devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !cfg!(test) {
+            match settings::persist_trust(&self.host_id, &devices) {
+                Ok(()) => {
+                    self.settings_error = None;
+                    self.settings_saved_at = Some(Instant::now());
+                }
+                Err(message) => self.settings_error = Some(message),
+            }
+        }
     }
 
     fn disconnect_viewer(&mut self) {
+        self.disengage_control();
+        self.reset_control_state();
         self.viewer = None;
         self.viewer_status = ViewerStatus::Idle;
         self.texture = None;
         self.texture_size = [0, 0];
+        self.viewer_target = None;
         self.reset_rx_stats();
         let ctx = self.ctx_handle.clone();
         self.set_fullscreen(&ctx, false);
@@ -475,11 +682,266 @@ impl AirCastApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
+    /// Oublie toutes les touches et boutons suivis localement (sans envoi).
+    fn reset_control_state(&mut self) {
+        self.control_engaged = false;
+        self.control_keys_down.clear();
+        self.control_buttons_down.clear();
+        self.control_wheel_accum = Vec2::ZERO;
+        self.control_video_rect = None;
+        self.control_exclusions.clear();
+    }
+
+    /// Relâche les touches et boutons encore enfoncés puis quitte le mode
+    /// de contrôle à distance.
+    fn disengage_control(&mut self) {
+        if !self.control_engaged
+            && self.control_keys_down.is_empty()
+            && self.control_buttons_down.is_empty()
+        {
+            return;
+        }
+        let mut releases = Vec::new();
+        for button in self.control_buttons_down.drain() {
+            releases.push(ControlEvent::MouseButton {
+                button,
+                pressed: false,
+            });
+        }
+        for key in self.control_keys_down.drain() {
+            releases.push(ControlEvent::Key {
+                key,
+                pressed: false,
+            });
+        }
+        if let Some(viewer) = &self.viewer {
+            for event in releases {
+                viewer.send_control(event);
+            }
+        }
+        self.control_engaged = false;
+        self.control_wheel_accum = Vec2::ZERO;
+    }
+
+    fn toggle_control(&mut self) {
+        if self.control_engaged {
+            self.disengage_control();
+        } else if self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.control_allowed())
+        {
+            self.control_engaged = true;
+        }
+    }
+
+    /// Envoie au spectateur les événements d'entrée capturés par egui lorsque
+    /// le contrôle à distance est activé. Les événements clavier et ceux
+    /// situés dans la zone vidéo sont consommés pour ne pas piloter l'interface
+    /// locale ; les boutons de l'interface restent utilisables.
+    fn capture_control_events(&mut self, ctx: &egui::Context) {
+        if !self.control_engaged {
+            return;
+        }
+        let allowed = self
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.control_allowed());
+        if !allowed {
+            self.disengage_control();
+            return;
+        }
+        let Some(video_rect) = self.control_video_rect else {
+            return;
+        };
+        if video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
+            return;
+        }
+        let exclusions = self.control_exclusions.clone();
+        let events = ctx.input_mut(|input| std::mem::take(&mut input.events));
+        let mut keep = Vec::with_capacity(events.len());
+        let mut outgoing: Vec<ControlEvent> = Vec::new();
+        let mut pointer_pos = ctx.input(|input| input.pointer.hover_pos());
+        let over_video = |pos: egui::Pos2| {
+            video_rect.contains(pos) && !exclusions.iter().any(|excluded| excluded.contains(pos))
+        };
+        for event in events {
+            match event {
+                egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    repeat,
+                    modifiers,
+                } => {
+                    let mapped = crate::control::control_key_from_egui(key)
+                        .or_else(|| physical_key.and_then(crate::control::control_key_from_egui));
+                    if let Some(control_key) = mapped {
+                        if pressed {
+                            if self.control_keys_down.contains(&control_key) {
+                                if repeat && !control_key.is_modifier() {
+                                    outgoing.push(ControlEvent::Key {
+                                        key: control_key,
+                                        pressed: false,
+                                    });
+                                    outgoing.push(ControlEvent::Key {
+                                        key: control_key,
+                                        pressed: true,
+                                    });
+                                }
+                            } else {
+                                self.control_keys_down.insert(control_key);
+                                outgoing.push(ControlEvent::Key {
+                                    key: control_key,
+                                    pressed: true,
+                                });
+                            }
+                        } else if self.control_keys_down.remove(&control_key) {
+                            outgoing.push(ControlEvent::Key {
+                                key: control_key,
+                                pressed: false,
+                            });
+                        }
+                    }
+                    // Toujours consommé : le clavier pilote le PC hôte.
+                    let _ = modifiers;
+                }
+                egui::Event::Text(_)
+                | egui::Event::Copy
+                | egui::Event::Cut
+                | egui::Event::Paste(_)
+                | egui::Event::PasteImage(_)
+                | egui::Event::MiddleClickPaste { .. } => {}
+                egui::Event::PointerMoved(pos) => {
+                    pointer_pos = Some(pos);
+                    if !self.control_buttons_down.is_empty() {
+                        if let Some((x, y)) = normalize_pointer(pos, video_rect) {
+                            outgoing.push(ControlEvent::PointerMove { x, y });
+                        }
+                    } else if over_video(pos) {
+                        if let Some((x, y)) = normalize_pointer(pos, video_rect) {
+                            outgoing.push(ControlEvent::PointerMove { x, y });
+                        }
+                    } else {
+                        keep.push(egui::Event::PointerMoved(pos));
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } => {
+                    let mouse_button = match button {
+                        egui::PointerButton::Primary => MouseButton::Left,
+                        egui::PointerButton::Secondary => MouseButton::Right,
+                        egui::PointerButton::Middle => MouseButton::Middle,
+                        egui::PointerButton::Extra1 => MouseButton::Back,
+                        egui::PointerButton::Extra2 => MouseButton::Forward,
+                    };
+                    if pressed && over_video(pos) {
+                        if let Some((x, y)) = normalize_pointer(pos, video_rect) {
+                            outgoing.push(ControlEvent::PointerMove { x, y });
+                        }
+                        self.control_buttons_down.insert(mouse_button);
+                        outgoing.push(ControlEvent::MouseButton {
+                            button: mouse_button,
+                            pressed: true,
+                        });
+                    } else if !pressed && self.control_buttons_down.remove(&mouse_button) {
+                        if let Some((x, y)) = normalize_pointer(pos, video_rect) {
+                            outgoing.push(ControlEvent::PointerMove { x, y });
+                        }
+                        outgoing.push(ControlEvent::MouseButton {
+                            button: mouse_button,
+                            pressed: false,
+                        });
+                    } else {
+                        keep.push(egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers,
+                        });
+                    }
+                }
+                egui::Event::MouseWheel {
+                    unit,
+                    delta,
+                    phase,
+                    source,
+                    modifiers,
+                } => {
+                    let pos = pointer_pos.or_else(|| ctx.input(|input| input.pointer.hover_pos()));
+                    if pos.is_some_and(over_video) {
+                        let (dx, dy) = wheel_detents(unit, delta, &mut self.control_wheel_accum);
+                        if dx != 0 || dy != 0 {
+                            outgoing.push(ControlEvent::Wheel { dx, dy });
+                        }
+                    } else {
+                        keep.push(egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            phase,
+                            source,
+                            modifiers,
+                        });
+                    }
+                }
+                egui::Event::WindowFocused(false) => {
+                    // Perte de focus : relâche tout pour éviter les touches bloquées.
+                    for button in self.control_buttons_down.drain() {
+                        outgoing.push(ControlEvent::MouseButton {
+                            button,
+                            pressed: false,
+                        });
+                    }
+                    for key in self.control_keys_down.drain() {
+                        outgoing.push(ControlEvent::Key {
+                            key,
+                            pressed: false,
+                        });
+                    }
+                    keep.push(egui::Event::WindowFocused(false));
+                }
+                other => keep.push(other),
+            }
+        }
+        ctx.input_mut(|input| {
+            input.events = keep;
+            if self.control_engaged {
+                input.smooth_scroll_delta = Vec2::ZERO;
+            }
+        });
+        if let Some(viewer) = &self.viewer {
+            for event in outgoing {
+                viewer.send_control(event);
+            }
+        }
+    }
+
+    fn video_display_rect(&self, area: egui::Rect) -> Option<egui::Rect> {
+        let _texture = self.texture.as_ref()?;
+        let (tex_w, tex_h) = (self.texture_size[0] as f32, self.texture_size[1] as f32);
+        if tex_w <= 0.0 || tex_h <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
+            return None;
+        }
+        let scale = (area.width() / tex_w).min(area.height() / tex_h);
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        Some(egui::Rect::from_center_size(
+            area.center(),
+            Vec2::new(tex_w * scale, tex_h * scale),
+        ))
+    }
+
     fn poll_viewer(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
         let mut latest_frame = None;
         let mut audio_packets = None;
         let mut audio_error = None;
+        let mut control_allowed = false;
         if let Some(viewer) = &self.viewer {
             while let Ok(event) = viewer.events.try_recv() {
                 events.push(event);
@@ -489,15 +951,25 @@ impl AirCastApp {
             latest_frame = viewer.take_frame();
             audio_packets = Some(viewer.audio_packets());
             audio_error = viewer.audio_error();
+            control_allowed = viewer.control_allowed();
         }
         if let Some(packets) = audio_packets {
             self.rx_audio_packets = packets;
             self.rx_audio_error = audio_error;
         }
         let mut error: Option<String> = None;
+        let mut pairing: Option<crate::viewer::ViewerPairing> = None;
+        let mut rejected_host: Option<String> = None;
         for event in events {
             match event {
-                ViewerEvent::Connected { server_name } => {
+                ViewerEvent::Connected {
+                    server_name,
+                    pairing: connected_pairing,
+                } => {
+                    if connected_pairing.is_some() {
+                        pairing = connected_pairing;
+                    }
+                    self.reset_control_state();
                     self.viewer_status = ViewerStatus::Streaming { server_name };
                     self.rx_window_start = Instant::now();
                     self.rx_window_frames = 0;
@@ -505,12 +977,29 @@ impl AirCastApp {
                     self.rx_fps = 0.0;
                     self.rx_kbps = 0.0;
                 }
+                ViewerEvent::TokenRejected { host_id } => {
+                    rejected_host = Some(host_id);
+                }
                 ViewerEvent::Error(message) => error = Some(message),
             }
+        }
+        if let Some(host_id) = rejected_host {
+            self.remembered_hosts
+                .retain(|remembered| remembered.host_id != host_id);
+            if self.remembered_hosts.is_empty() {
+                self.settings_saved_at = None;
+            }
+            self.persist_settings_background();
+        }
+        if let Some(pairing) = pairing {
+            let address = self.viewer_target.clone();
+            self.remember_host(pairing, address);
         }
 
         if let Some(message) = error {
             if self.viewer_status != ViewerStatus::Idle {
+                self.disengage_control();
+                self.reset_control_state();
                 self.viewer = None;
                 self.texture = None;
                 self.texture_size = [0, 0];
@@ -518,6 +1007,10 @@ impl AirCastApp {
                 self.set_fullscreen(ctx, false);
             }
             return;
+        }
+        if self.control_engaged && !control_allowed {
+            self.disengage_control();
+            self.reset_control_state();
         }
 
         if let Some(frame) = latest_frame {
@@ -648,7 +1141,7 @@ impl AirCastApp {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("AirCast PC {}", update::CURRENT_VERSION))
+                RichText::new(format!("AirCast {}", update::CURRENT_VERSION))
                     .size(18.0)
                     .strong()
                     .family(bold_family()),
@@ -681,7 +1174,7 @@ impl AirCastApp {
                 );
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("AirCast PC vérifie les mises à jour auprès de GitHub.")
+                    RichText::new("AirCast vérifie les mises à jour auprès de GitHub.")
                         .size(12.5)
                         .color(th().muted),
                 );
@@ -878,7 +1371,7 @@ impl AirCastApp {
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
                         ui.label(
-                            RichText::new("AirCast PC")
+                            RichText::new("AirCast")
                                 .size(18.5)
                                 .strong()
                                 .family(bold_family())
@@ -1012,6 +1505,9 @@ impl AirCastApp {
             frames_sent: host.frames_sent(),
             bytes_sent: host.bytes_sent(),
             audio_status: host.audio_status(),
+            control_allowed: host.remote_control_allowed(),
+            control_reason: host.remote_control_reason(),
+            control_active: host.remote_control_active(),
         });
         let port = host_view
             .as_ref()
@@ -1099,6 +1595,15 @@ impl AirCastApp {
                         .color(th().muted),
                 );
             }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Nom affiché aux spectateurs : {}",
+                    net::resolve_device_name(&self.device_name)
+                ))
+                .size(11.5)
+                .color(th().muted),
+            );
             ui.add_space(6.0);
             if painted_button(
                 ui,
@@ -1205,6 +1710,42 @@ impl AirCastApp {
                     });
                     if let Some(detail) = audio_detail {
                         ui.label(RichText::new(detail).size(11.0).color(th().muted));
+                    }
+                    if info.control_allowed {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let (dot, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                3.0,
+                                if info.control_active {
+                                    th().warning
+                                } else {
+                                    th().muted
+                                },
+                            );
+                            ui.label(
+                                RichText::new(if info.control_active {
+                                    "Contrôle à distance actif (souris et clavier)"
+                                } else {
+                                    "Contrôle à distance autorisé (souris et clavier)"
+                                })
+                                .size(12.5)
+                                .color(if info.control_active {
+                                    th().warning
+                                } else {
+                                    th().text
+                                }),
+                            );
+                        });
+                    } else if let Some(reason) = &info.control_reason {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Contrôle à distance indisponible : {reason}"))
+                                .size(11.5)
+                                .color(th().warning),
+                        );
                     }
                     #[cfg(windows)]
                     {
@@ -1467,11 +2008,31 @@ impl AirCastApp {
                 );
                 ui.label(
                     RichText::new(
-                        "Envoie le son de votre PC aux spectateurs récents (AirCast PC 1.4+).",
+                        "Envoie le son de votre PC aux spectateurs récents (AirCast 1.4+).",
                     )
                     .size(11.0)
                     .color(th().muted),
                 );
+                ui.add_space(4.0);
+                painted_checkbox(
+                    ui,
+                    &mut self.remote_control,
+                    "Autoriser le contrôle à distance (souris et clavier)",
+                );
+                ui.label(
+                    RichText::new(
+                        "Permet aux spectateurs récents (AirCast 1.4.4+) de piloter la souris et le clavier de ce PC pendant le partage.",
+                    )
+                    .size(11.0)
+                    .color(th().muted),
+                );
+                if let Some(limitation) = crate::control::platform_limitation() {
+                    ui.label(
+                        RichText::new(limitation)
+                            .size(11.0)
+                            .color(th().warning),
+                    );
+                }
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     let port_label = ui.label(RichText::new("Port TCP").size(12.5).color(th().muted));
@@ -1554,6 +2115,7 @@ impl AirCastApp {
                                         ui.add_space(5.0);
                                     }
                                     let address = host.address();
+                                    let remembered = self.remembered_for_discovered(host);
                                     let selected = self.address.trim() == address;
                                     Frame::new()
                                         .fill(if selected { th().accent_soft } else { th().field_bg })
@@ -1591,7 +2153,11 @@ impl AirCastApp {
                                                             th().success,
                                                         );
                                                         ui.label(
-                                                            RichText::new("Prêt à connecter")
+                                                            RichText::new(if remembered.is_some() {
+                                                                "Appareil mémorisé — connexion sans code"
+                                                            } else {
+                                                                "Prêt à connecter"
+                                                            })
                                                                 .size(11.5)
                                                                 .color(th().success),
                                                         );
@@ -1613,7 +2179,11 @@ impl AirCastApp {
                                                         .clicked()
                                                         {
                                                             self.address = address.clone();
-                                                            if parse_code(&self.viewer_code)
+                                                            if let Some(remembered) = &remembered {
+                                                                self.start_remembered_viewer(
+                                                                    remembered,
+                                                                );
+                                                            } else if parse_code(&self.viewer_code)
                                                                 .is_some()
                                                             {
                                                                 self.start_viewer();
@@ -1637,6 +2207,68 @@ impl AirCastApp {
                     if let ViewerStatus::Failed(message) = &self.viewer_status {
                         error_banner(ui, message);
                         ui.add_space(10.0);
+                    }
+
+                    if let Some(remembered) = self.remembered_for_input(&self.address) {
+                        Frame::new()
+                            .fill(th().accent_soft)
+                            .stroke(Stroke::new(1.0, th().accent))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Appareil mémorisé : {}",
+                                        if remembered.name.is_empty() {
+                                            "PC AirCast"
+                                        } else {
+                                            remembered.name.as_str()
+                                        }
+                                    ))
+                                    .size(13.5)
+                                    .strong()
+                                    .family(bold_family())
+                                    .color(th().text),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Cet appareil a déjà été autorisé : vous pouvez le rejoindre sans ressaisir le code.",
+                                    )
+                                    .size(11.5)
+                                    .color(th().muted),
+                                );
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if painted_button(
+                                        ui,
+                                        "Rejoindre sans code",
+                                        Some(Icon::Play),
+                                        th().accent,
+                                        Stroke::NONE,
+                                        th().accent_text,
+                                        Vec2::new(184.0, 32.0),
+                                        12.5,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.start_remembered_viewer(&remembered);
+                                    }
+                                    if small_button(ui, "Oublier cet appareil") {
+                                        self.remembered_hosts.retain(|host| {
+                                            host.host_id != remembered.host_id
+                                        });
+                                        self.persist_settings_background();
+                                    }
+                                });
+                            });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Ou saisissez le code de sécurité ci-dessous pour réassocier cet appareil.")
+                                .size(11.5)
+                                .color(th().muted),
+                        );
+                        ui.add_space(6.0);
                     }
 
                     let address_label = field_label(ui, "Adresse du partageur :");
@@ -1739,6 +2371,17 @@ impl AirCastApp {
             ViewerStatus::Streaming { server_name } => server_name.clone(),
             _ => String::new(),
         };
+        let (control_supported, control_allowed, control_active) = self
+            .viewer
+            .as_ref()
+            .map(|viewer| {
+                (
+                    viewer.control_supported(),
+                    viewer.control_allowed(),
+                    viewer.control_active(),
+                )
+            })
+            .unwrap_or((false, false, false));
 
         ui.horizontal(|ui| {
             status_pill(ui, "En direct", th().success);
@@ -1773,6 +2416,19 @@ impl AirCastApp {
                 )
                 .on_hover_text(error);
             }
+            if control_supported {
+                if control_allowed {
+                    if self.control_engaged || control_active {
+                        status_pill(ui, "Contrôle actif", th().warning);
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Contrôle à distance désactivé par l'hôte")
+                            .size(11.5)
+                            .color(th().muted),
+                    );
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if danger_button_small(ui, "Déconnecter") {
                     self.disconnect_viewer();
@@ -1780,6 +2436,16 @@ impl AirCastApp {
                 if secondary_button(ui, "Plein écran (F11)") {
                     let ctx = self.ctx_handle.clone();
                     self.set_fullscreen(&ctx, true);
+                }
+                if control_supported && control_allowed {
+                    let label = if self.control_engaged {
+                        "Reprendre la main"
+                    } else {
+                        "Activer le contrôle"
+                    };
+                    if secondary_button(ui, label) {
+                        self.toggle_control();
+                    }
                 }
             });
         });
@@ -1793,8 +2459,9 @@ impl AirCastApp {
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(14), Color32::from_rgb(4, 7, 13));
+        let paint_area = rect.shrink(6.0);
         if self.texture.is_some() {
-            self.paint_video(&painter, rect.shrink(6.0));
+            self.paint_video(&painter, paint_area);
         } else {
             painter.text(
                 rect.center(),
@@ -1804,7 +2471,9 @@ impl AirCastApp {
                 th().muted,
             );
         }
-        if response.double_clicked() {
+        self.control_video_rect = self.video_display_rect(paint_area);
+        self.control_exclusions.clear();
+        if !self.control_engaged && response.double_clicked() {
             let ctx = self.ctx_handle.clone();
             self.set_fullscreen(&ctx, true);
         }
@@ -1821,6 +2490,46 @@ impl AirCastApp {
             ),
         );
 
+        card(ui, |ui| {
+            card_title(ui, "Nom de l'appareil");
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "Ce nom est affiché aux spectateurs dans la liste des PC détectés et pendant la diffusion.",
+                )
+                .size(11.5)
+                .color(th().muted),
+            );
+            ui.add_space(6.0);
+            let name_label = field_label(ui, "Nom personnalisé :");
+            let mut name = self.device_name.clone();
+            let response = ui
+                .add(
+                    egui::TextEdit::singleline(&mut name)
+                        .hint_text(net::device_name())
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 8)),
+                )
+                .labelled_by(name_label.id);
+            if response.changed() {
+                self.device_name = name
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(settings::MAX_DEVICE_NAME_CHARS)
+                    .collect();
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Nom utilisé actuellement : {} (laissez vide pour utiliser le nom du système)",
+                    net::resolve_device_name(&self.device_name)
+                ))
+                .size(11.0)
+                .color(th().muted),
+            );
+        });
+
+        ui.add_space(9.0);
         card(ui, |ui| {
             card_title(ui, "Thème de l'interface");
             ui.add_space(2.0);
@@ -1861,7 +2570,7 @@ impl AirCastApp {
             );
             ui.label(
                 RichText::new(
-                    "Le son est transmis aux spectateurs équipés d'AirCast PC 1.4 ou plus récent.",
+                    "Le son est transmis aux spectateurs équipés d'AirCast 1.4 ou plus récent.",
                 )
                 .size(11.0)
                 .color(th().muted),
@@ -1870,7 +2579,7 @@ impl AirCastApp {
             if painted_checkbox(
                 ui,
                 &mut autostart,
-                "Lancer AirCast PC au démarrage de la session",
+                "Lancer AirCast au démarrage de la session",
             )
             .changed()
             {
@@ -1908,6 +2617,104 @@ impl AirCastApp {
             shortcut_row(ui, "Démarrer / Arrêter le partage", "Ctrl + Maj + S");
             shortcut_row(ui, "Réduire l'application", "Ctrl + H");
             shortcut_row(ui, "Plein écran de la visionneuse", "F11");
+        });
+
+        ui.add_space(9.0);
+        card(ui, |ui| {
+            card_title(ui, "Appareils mémorisés");
+            ui.label(
+                RichText::new(
+                    "Les appareils déjà admis peuvent se reconnecter sans ressaisir le code de sécurité. Retirez un appareil pour révoquer son accès.",
+                )
+                .size(11.5)
+                .color(th().muted),
+            );
+            ui.add_space(8.0);
+            section_title(ui, "AUTORISÉS À REJOINDRE CE PC");
+            let devices = self
+                .trusted_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if devices.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Aucun appareil autorisé. Un spectateur est mémorisé après sa première connexion avec le code.",
+                    )
+                    .size(11.5)
+                    .color(th().muted),
+                );
+            } else {
+                for device in &devices {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(if device.name.is_empty() {
+                                "Appareil sans nom"
+                            } else {
+                                device.name.as_str()
+                            })
+                            .size(12.5)
+                            .color(th().text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if small_button(ui, "Retirer") {
+                                self.trusted_devices
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .retain(|known| known.token != device.token);
+                                self.persist_trust_list();
+                            }
+                        });
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            section_title(ui, "REJOIGNABLES SANS CODE DEPUIS CE PC");
+            if self.remembered_hosts.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "Aucun hôte mémorisé. Connectez-vous une première fois avec le code : l'hôte sera mémorisé.",
+                    )
+                    .size(11.5)
+                    .color(th().muted),
+                );
+            } else {
+                let hosts = self.remembered_hosts.clone();
+                for host in &hosts {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(
+                                RichText::new(if host.name.is_empty() {
+                                    "PC AirCast"
+                                } else {
+                                    host.name.as_str()
+                                })
+                                .size(12.5)
+                                .color(th().text),
+                            );
+                            ui.label(
+                                RichText::new(if host.address.is_empty() {
+                                    "Adresse inconnue"
+                                } else {
+                                    host.address.as_str()
+                                })
+                                .font(FontId::monospace(10.5))
+                                .color(th().muted),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if small_button(ui, "Oublier") {
+                                self.remembered_hosts
+                                    .retain(|known| known.host_id != host.host_id);
+                                self.persist_settings_background();
+                            }
+                        });
+                    });
+                }
+            }
         });
 
         ui.add_space(9.0);
@@ -2050,6 +2857,15 @@ impl AirCastApp {
     }
 
     fn show_fullscreen(&mut self, ui: &mut egui::Ui) {
+        let (control_supported, control_allowed) = self
+            .viewer
+            .as_ref()
+            .map(|viewer| (viewer.control_supported(), viewer.control_allowed()))
+            .unwrap_or((false, false));
+        let mut panel_rect = egui::Rect::NOTHING;
+        let mut exclusions = Vec::new();
+        let mut exit_fullscreen = false;
+        let mut toggle_control = false;
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -2058,6 +2874,7 @@ impl AirCastApp {
             )
             .show(ui, |ui| {
                 let rect = ui.max_rect();
+                panel_rect = rect;
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, CornerRadius::same(0), Color32::from_rgb(2, 4, 8));
                 if self.texture.is_some() {
@@ -2073,11 +2890,11 @@ impl AirCastApp {
                 }
 
                 let button_size = Vec2::new(190.0, 36.0);
-                let button_rect = egui::Rect::from_min_size(
+                let exit_rect = egui::Rect::from_min_size(
                     egui::pos2(rect.right() - button_size.x - 18.0, rect.top() + 18.0),
                     button_size,
                 );
-                let button = egui::Button::new(
+                let exit_button = egui::Button::new(
                     RichText::new("Quitter le plein écran")
                         .size(13.0)
                         .color(Color32::WHITE),
@@ -2085,17 +2902,44 @@ impl AirCastApp {
                 .fill(Color32::from_rgba_unmultiplied(20, 26, 42, 210))
                 .stroke(Stroke::new(1.0, th().border))
                 .corner_radius(CornerRadius::same(9));
-                if ui.put(button_rect, button).clicked() {
-                    let ctx = self.ctx_handle.clone();
-                    self.set_fullscreen(&ctx, false);
+                if ui.put(exit_rect, exit_button).clicked() {
+                    exit_fullscreen = true;
+                }
+                exclusions.push(exit_rect);
+                if control_supported && control_allowed {
+                    let control_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            rect.right() - button_size.x - 18.0,
+                            rect.top() + 18.0 + button_size.y + 8.0,
+                        ),
+                        button_size,
+                    );
+                    let label = if self.control_engaged {
+                        "Reprendre la main"
+                    } else {
+                        "Activer le contrôle"
+                    };
+                    let control_button =
+                        egui::Button::new(RichText::new(label).size(13.0).color(Color32::WHITE))
+                            .fill(if self.control_engaged {
+                                Color32::from_rgba_unmultiplied(120, 74, 20, 220)
+                            } else {
+                                Color32::from_rgba_unmultiplied(20, 26, 42, 210)
+                            })
+                            .stroke(Stroke::new(1.0, th().border))
+                            .corner_radius(CornerRadius::same(9));
+                    if ui.put(control_rect, control_button).clicked() {
+                        toggle_control = true;
+                    }
+                    exclusions.push(control_rect);
                 }
 
                 let stats_rect = egui::Rect::from_min_size(
                     egui::pos2(rect.left() + 18.0, rect.top() + 18.0),
-                    Vec2::new(250.0, 26.0),
+                    Vec2::new(360.0, 26.0),
                 );
                 let stats_text = format!(
-                    "{:.1} i/s · {:.0} kb/s{}{}",
+                    "{:.1} i/s · {:.0} kb/s{}{}{}",
                     self.rx_fps,
                     self.rx_kbps,
                     self.rx_last_res
@@ -2103,6 +2947,11 @@ impl AirCastApp {
                         .unwrap_or_default(),
                     if self.rx_audio_packets > 0 {
                         " · Audio"
+                    } else {
+                        ""
+                    },
+                    if self.control_engaged {
+                        " · Contrôle actif"
                     } else {
                         ""
                     }
@@ -2115,17 +2964,26 @@ impl AirCastApp {
                     Color32::from_rgba_unmultiplied(233, 238, 248, 190),
                 );
             });
+        self.control_video_rect = if self.texture.is_some() {
+            self.video_display_rect(panel_rect)
+        } else {
+            None
+        };
+        self.control_exclusions = exclusions;
+        if exit_fullscreen {
+            let ctx = self.ctx_handle.clone();
+            self.set_fullscreen(&ctx, false);
+        }
+        if toggle_control {
+            self.toggle_control();
+        }
     }
 
     fn paint_video(&self, painter: &egui::Painter, area: egui::Rect) {
         let Some(texture) = &self.texture else { return };
-        let (tex_w, tex_h) = (self.texture_size[0] as f32, self.texture_size[1] as f32);
-        if tex_w <= 0.0 || tex_h <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
+        let Some(image_rect) = self.video_display_rect(area) else {
             return;
-        }
-        let scale = (area.width() / tex_w).min(area.height() / tex_h);
-        let size = Vec2::new(tex_w * scale, tex_h * scale);
-        let image_rect = egui::Rect::from_center_size(area.center(), size);
+        };
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         painter.image(texture.id(), image_rect, uv, Color32::WHITE);
     }
@@ -2158,17 +3016,29 @@ impl eframe::App for AirCastApp {
         self.poll_viewer(&ctx);
         self.poll_update(&ctx);
 
-        let fullscreen_view =
-            self.fullscreen && matches!(self.viewer_status, ViewerStatus::Streaming { .. });
-        if self.fullscreen && matches!(self.viewer_status, ViewerStatus::Streaming { .. }) {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let streaming = matches!(self.viewer_status, ViewerStatus::Streaming { .. });
+        let fullscreen_view = self.fullscreen && streaming;
+        let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let f11_pressed = ctx.input(|i| i.key_pressed(egui::Key::F11));
+        if streaming && self.control_engaged {
+            // En contrôle à distance, Échap libère la souris/clavier et F11
+            // bascule le plein écran local sans être envoyé au PC hôte.
+            if escape_pressed {
+                self.disengage_control();
+                consume_key_events(&ctx, egui::Key::Escape);
+            }
+            if f11_pressed {
+                let on = !self.fullscreen;
+                self.set_fullscreen(&ctx, on);
+                consume_key_events(&ctx, egui::Key::F11);
+            }
+        } else if self.fullscreen && streaming {
+            if escape_pressed {
                 self.disconnect_viewer();
-            } else if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+            } else if f11_pressed {
                 self.set_fullscreen(&ctx, false);
             }
-        } else if matches!(self.viewer_status, ViewerStatus::Streaming { .. })
-            && ctx.input(|i| i.key_pressed(egui::Key::F11))
-        {
+        } else if streaming && f11_pressed {
             self.set_fullscreen(&ctx, true);
         }
 
@@ -2176,7 +3046,10 @@ impl eframe::App for AirCastApp {
             egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT),
             egui::Key::S,
         );
-        if !fullscreen_view && ctx.input_mut(|i| i.consume_shortcut(&toggle_shortcut)) {
+        if !fullscreen_view
+            && !self.control_engaged
+            && ctx.input_mut(|i| i.consume_shortcut(&toggle_shortcut))
+        {
             if self.host.is_some() {
                 self.stop_host();
             } else {
@@ -2185,8 +3058,11 @@ impl eframe::App for AirCastApp {
             }
         }
         let hide_shortcut = egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::H);
-        if ctx.input_mut(|i| i.consume_shortcut(&hide_shortcut)) {
+        if !self.control_engaged && ctx.input_mut(|i| i.consume_shortcut(&hide_shortcut)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if streaming && self.control_engaged {
+            self.capture_control_events(&ctx);
         }
 
         if fullscreen_view {
@@ -2581,6 +3457,60 @@ fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
+}
+
+fn consume_key_events(ctx: &egui::Context, key: egui::Key) {
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key {
+                    key: event_key,
+                    pressed: true,
+                    ..
+                } if *event_key == key
+            )
+        });
+    });
+}
+
+/// Convertit une position écran en coordonnées normalisées 0..=65535 dans
+/// la zone d'affichage de la vidéo (bordures comprises : la valeur est bornée).
+fn normalize_pointer(pos: egui::Pos2, rect: egui::Rect) -> Option<(u16, u16)> {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    let nx = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+    let ny = ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+    Some((
+        (nx * 65_535.0).round() as u16,
+        (ny * 65_535.0).round() as u16,
+    ))
+}
+
+/// Convertit un déplacement de molette egui en crans de 120 unités.
+fn wheel_detents(unit: egui::MouseWheelUnit, delta: Vec2, accum: &mut Vec2) -> (i16, i16) {
+    let factor = match unit {
+        egui::MouseWheelUnit::Line => 1.0,
+        egui::MouseWheelUnit::Point => 1.0 / 40.0,
+        egui::MouseWheelUnit::Page => 3.0,
+    };
+    accum.x += delta.x * factor;
+    accum.y += delta.y * factor;
+    // Troncature vers zéro : le reliquat garde toujours le même signe et ne
+    // provoque pas de cran inverse parasite sur l'axe transversal.
+    let steps_x = accum.x.trunc();
+    let steps_y = accum.y.trunc();
+    if steps_x != 0.0 {
+        accum.x -= steps_x;
+    }
+    if steps_y != 0.0 {
+        accum.y -= steps_y;
+    }
+    (
+        steps_x.clamp(-20.0, 20.0) as i16 * WHEEL_DETENT,
+        steps_y.clamp(-20.0, 20.0) as i16 * WHEEL_DETENT,
+    )
 }
 
 fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
@@ -3179,11 +4109,13 @@ mod tests {
                     name: "PC Salon".to_string(),
                     ip: "192.168.1.20".parse().unwrap(),
                     port: 47800,
+                    host_id: Some("host-salon".to_string()),
                 },
                 DiscoveredHost {
                     name: "Portable-Bureau".to_string(),
                     ip: "192.168.1.31".parse().unwrap(),
                     port: 47800,
+                    host_id: None,
                 },
             ];
             app.address = "192.168.1.20:47800".to_string();
@@ -3279,5 +4211,60 @@ mod tests {
             .unwrap()
             .save(out_dir.join("07-theme-clair.png"))
             .unwrap();
+    }
+
+    #[test]
+    fn normalize_pointer_maps_to_normalized_range() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), Vec2::new(400.0, 300.0));
+        assert_eq!(normalize_pointer(rect.min, rect), Some((0, 0)));
+        assert_eq!(
+            normalize_pointer(rect.min + Vec2::new(200.0, 150.0), rect),
+            Some((32_768, 32_768))
+        );
+        assert_eq!(normalize_pointer(rect.max, rect), Some((65_535, 65_535)));
+        // Hors de la zone vidéo : borné aux extrémités.
+        assert_eq!(
+            normalize_pointer(rect.min - Vec2::new(50.0, 50.0), rect),
+            Some((0, 0))
+        );
+        assert_eq!(
+            normalize_pointer(rect.max + Vec2::new(50.0, 50.0), rect),
+            Some((65_535, 65_535))
+        );
+        let empty = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::ZERO);
+        assert_eq!(normalize_pointer(egui::pos2(0.0, 0.0), empty), None);
+    }
+
+    #[test]
+    fn wheel_detents_converts_line_point_and_page_units() {
+        use egui::MouseWheelUnit::{Line, Page, Point};
+
+        let mut accum = Vec2::ZERO;
+        assert_eq!(
+            wheel_detents(Line, Vec2::new(0.0, 1.0), &mut accum),
+            (0, 120)
+        );
+        assert_eq!(
+            wheel_detents(Line, Vec2::new(1.0, -1.0), &mut accum),
+            (120, -120)
+        );
+        assert_eq!(
+            wheel_detents(Page, Vec2::new(0.0, 1.0), &mut accum),
+            (0, 360)
+        );
+        // Le mode Point (pixels/trackpad) accumule avant de produire un cran
+        // (40 px = un cran) sans produire de cran parasite sur l'autre axe.
+        assert_eq!(
+            wheel_detents(Point, Vec2::new(0.0, 20.0), &mut accum),
+            (0, 0)
+        );
+        assert_eq!(
+            wheel_detents(Point, Vec2::new(0.0, 20.0), &mut accum),
+            (0, 120)
+        );
+        assert_eq!(
+            wheel_detents(Point, Vec2::new(-40.0, 0.0), &mut accum),
+            (-120, 0)
+        );
     }
 }

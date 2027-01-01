@@ -15,7 +15,7 @@ use std::thread;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_URL: &str = "https://github.com/Becklig/aircast-pc/releases/latest";
 const API_LATEST: &str = "https://api.github.com/repos/Becklig/aircast-pc/releases/latest";
-const USER_AGENT: &str = concat!("AirCast-PC/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("AirCast/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseAsset {
@@ -68,7 +68,7 @@ pub struct DownloadedUpdate {
 
 #[derive(Debug)]
 pub enum InstallOutcome {
-    /// AirCast PC va se fermer, installer la mise à jour et redémarrer.
+    /// AirCast va se fermer, installer la mise à jour et redémarrer.
     Restarting,
     /// Le fichier est téléchargé ; l'utilisateur doit l'installer lui-même.
     Manual { instructions: String },
@@ -620,7 +620,7 @@ pub fn open_folder(path: &Path) {
 }
 
 /// Installe la mise à jour téléchargée. Pour les cibles automatiques, un
-/// petit script attend la fermeture d'AirCast PC, installe la nouvelle
+/// petit script attend la fermeture d'AirCast, installe la nouvelle
 /// version puis la relance : l'appelant doit ensuite quitter le processus.
 pub fn install(
     target: &InstallTarget,
@@ -758,11 +758,11 @@ mod tests {
     fn parses_release_json() {
         let json = r#"{
             "tag_name": "v1.1.0",
-            "name": "AirCast PC 1.1.0",
+            "name": "AirCast 1.1.0",
             "body": "Corrections et mises à jour",
             "html_url": "https://github.com/Becklig/aircast-pc/releases/tag/v1.1.0",
             "assets": [
-                {"name": "AirCast-PC-1.1.0-Windows-x64-Setup.exe", "browser_download_url": "https://example.test/setup.exe"},
+                {"name": "AirCast-1.1.0-Windows-x64-Setup.exe", "browser_download_url": "https://example.test/setup.exe"},
                 {"name": "aircast-pc_1.1.0_amd64.deb", "browser_download_url": "https://example.test/app.deb"}
             ]
         }"#;

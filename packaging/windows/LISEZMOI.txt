@@ -1,46 +1,63 @@
-AirCast PC - Partage d'écran PC à PC sur le réseau local
+AirCast - Partage d'écran PC à PC sur le réseau local
 =========================================================
 
 UTILISATION RAPIDE
 ------------------
 1. Sur le PC qui partage l'écran :
-   - ouvrez AirCast PC et choisissez « Partager » dans la barre latérale ;
+   - ouvrez AirCast et choisissez « Partager » dans la barre latérale ;
    - choisissez « Écran complet » ou « Application (fenêtre) » et la cible à partager ;
    - réglez la fluidité (jusqu'à 60 images/s), la qualité et la résolution, et cochez
-     « Afficher le curseur de la souris » si vous voulez inclure le pointeur et/ou
-     « Partager l'audio du système » pour transmettre le son du PC (spectateurs 1.4+) ;
+     « Afficher le curseur de la souris » si vous voulez inclure le pointeur,
+     « Partager l'audio du système » pour transmettre le son du PC (spectateurs 1.4+)
+     et/ou « Autoriser le contrôle à distance (souris et clavier) » pour permettre au
+     spectateur de piloter ce PC (spectateurs 1.4.4+) ;
    - cliquez sur « Démarrer le partage » ;
    - notez l'adresse affichée (ex. 192.168.1.20:47800) et le code de sécurité à 6 chiffres.
    - Si Windows demande l'autorisation d'accéder au réseau, autorisez les réseaux privés.
 
 2. Sur l'autre PC (même réseau local) :
-   - ouvrez AirCast PC et choisissez « Regarder » dans la barre latérale ;
+   - ouvrez AirCast et choisissez « Regarder » dans la barre latérale ;
    - le PC hôte apparaît automatiquement dans « PC détectés sur le réseau local » :
      cliquez sur « Rejoindre » (ou sur la ligne), ou saisissez son adresse manuellement ;
    - entrez le code de sécurité puis cliquez sur « Se connecter ».
+   - Après cette première connexion, l'hôte et l'appareil sont mémorisés : utilisez
+     « Rejoindre sans code » pour vous reconnecter directement (ou ressaisissez le code
+     si l'hôte a retiré l'appareil).
 
 3. Le bouton « Plein écran (F11) » (ou un double-clic sur la vidéo) passe en plein écran.
-   Échap ou F11 permet d'en sortir.
+   Échap ou F11 permet d'en sortir ; hors contrôle, Échap met fin à la connexion.
 
-4. L'onglet « Réglages » permet de choisir parmi dix thèmes de couleurs, d'activer le
-   partage de l'audio du système, le lancement automatique et la vérification des mises à
-   jour, et d'afficher les raccourcis clavier (Ctrl+Maj+S : démarrer/arrêter le partage,
-   Ctrl+H : réduire l'application, F11 : plein écran). Cliquez sur « Enregistrer » pour
-   conserver les réglages (ils le sont aussi à la fermeture).
+4. Contrôle à distance (si autorisé par l'hôte) : pendant la diffusion, cliquez sur
+   « Activer le contrôle » puis utilisez la souris et le clavier dans la zone vidéo.
+   « Reprendre la main » ou Échap relâche le contrôle ; F11 bascule le plein écran local.
+   Disponible sous Windows et Linux X11 (pas sous Wayland natif).
+
+5. L'onglet « Réglages » permet de choisir parmi dix thèmes de couleurs, de définir le nom
+   de l'appareil, d'activer le partage de l'audio, le lancement automatique et la
+   vérification des mises à jour, de gérer les appareils mémorisés (révoquer un appareil
+   autorisé ou oublier un hôte), et d'afficher les raccourcis clavier (Ctrl+Maj+S :
+   démarrer/arrêter le partage, Ctrl+H : réduire l'application, F11 : plein écran).
+   Cliquez sur « Enregistrer » pour conserver les réglages (ils le sont aussi à la
+   fermeture).
 
 MISES À JOUR
 ------------
 Dans « Réglages » → « Mise à jour & Système », cliquez sur « Rechercher des mises à jour ».
-AirCast PC vérifie aussi automatiquement au démarrage si une nouvelle version est publiée sur
+AirCast vérifie aussi automatiquement au démarrage si une nouvelle version est publiée sur
 GitHub ; un bouton « Mise à jour » apparaît alors dans l'en-tête. Il suffit de cliquer sur
-« Télécharger et installer » : AirCast PC se ferme, installe la nouvelle version puis redémarre
+« Télécharger et installer » : AirCast se ferme, installe la nouvelle version puis redémarre
 automatiquement.
 
 CONSEILS
 --------
 - Les deux PC doivent être sur le même réseau local (Wi-Fi ou Ethernet).
 - Le code de sécurité protège l'accès au partage : ne le communiquez qu'à des personnes de confiance.
-- Les flux ne sont pas chiffrés : utilisez AirCast PC sur un réseau de confiance.
+- Les appareils mémorisés reçoivent un jeton aléatoire après une connexion par code ; retirez
+  un appareil dans « Réglages → Appareils mémorisés » pour révoquer son accès. Les jetons sont
+  enregistrés dans le fichier de réglages local, à protéger comme un secret.
+- Les flux ne sont pas chiffrés (vidéo, audio, code, jetons et contrôle) : utilisez AirCast sur
+  un réseau de confiance. Le contrôle à distance est désactivé par défaut et ne doit être
+  autorisé que si vous acceptez que le spectateur pilote ce PC.
 - La capture d'une fenêtre individuelle dépend du système : sous Windows elle fonctionne
   pour la plupart des applications ; les jeux en plein écran exclusif peuvent nécessiter
   le partage de l'écran complet.
@@ -52,14 +69,18 @@ CONSEILS
   Windows », ou autorisez aircast-pc.exe dans Pare-feu Windows Defender.
 - Audio : cochez « Partager l'audio du système » avant de démarrer le partage. Le son est
   capturé sur la sortie par défaut de Windows (WASAPI, tampon 60 ms) et lu automatiquement
-  chez les spectateurs équipés d'AirCast PC 1.4 ou plus récent. Les files audio sont bornées
+  chez les spectateurs équipés d'AirCast 1.4 ou plus récent. Les files audio sont bornées
   à environ 100 ms de chaque côté et un nouveau spectateur démarre sur le son en cours
   (aucun historique en retard n'est rejoué). Vérifiez le volume des deux PC ; l'état de
   l'audio est indiqué dans la carte « Code de sécurité & Adresse ».
+- Nom de l'appareil : modifiable dans « Réglages → Nom de l'appareil » (48 caractères au
+  maximum, vide = nom du système) ; relancez le partage pour mettre à jour la découverte.
+- Contrôle à distance : sous Windows, les fenêtres élevées (administrateur) ou les invites
+  UAC peuvent ignorer les entrées simulées.
 - Thèmes : Nordic Dark, Amethyst Night, Crisp Light, Cyber Teal, Carbon & Amber,
   Forest Moss, Warm Cream & Navy, Solarized Dark, Dracula / Retro Cyber et
   Monochrome Stealth.
 
-Désinstallation : Paramètres Windows > Applications > AirCast PC, ou le raccourci « Désinstaller AirCast PC » du menu Démarrer.
+Désinstallation : Paramètres Windows > Applications > AirCast, ou le raccourci « Désinstaller AirCast » du menu Démarrer.
 
 Code source : https://github.com/Becklig/aircast-pc (licence MIT)
